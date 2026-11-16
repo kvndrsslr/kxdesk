@@ -880,6 +880,9 @@ fn fail(io: std.Io, err: anyerror) noreturn {
         // `server_mode.disabled`. Naming the key is the whole answer, since the
         // person running this is the one who set it.
         error.ServerModeDisabled => "kxdesk: server mode is disabled on this machine (state: server-mode.disabled)",
+        // The mode is the session's: 1Password answers the logged-in user, and
+        // `op` refuses a config directory owned by another one.
+        error.ServerModeNeedsUser => "kxdesk: server mode runs as you - run it without sudo",
         else => @errorName(err),
     });
     std.process.exit(1);

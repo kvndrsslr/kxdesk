@@ -106,6 +106,13 @@ pub fn serverMode(arena: std.mem.Allocator, io: std.Io, args: []const []const u8
     const verb = if (args.len > 0) args[0] else "status";
     if (args.len > 1) return error.UnknownArgument;
 
+    // Root is the wrong session for every verb: `op` refuses a config directory
+    // owned by another user (`~/.config/op` is the caller's), and the app
+    // integration answers the logged-in user, not a root process. Without this,
+    // `sudo kxdesk server-mode enter` fails at the first `op` call with an
+    // ownership error that says nothing about the cause.
+    if (std.c.geteuid() == 0) return error.ServerModeNeedsUser;
+
     // Before anything else, and for every verb including `status`: a machine the
     // store has switched off has no mode to enter, leave or ask about, and this
     // is the one place that decides it for a shell. The store is opened here
