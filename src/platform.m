@@ -4,6 +4,7 @@
 #include <CoreAudio/AudioHardwareTapping.h>
 #include <CoreAudio/CATapDescription.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreServices/CoreServices.h>
 #include <CoreText/CoreText.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/hidsystem/IOHIDLib.h>
@@ -2466,4 +2467,86 @@ bool kx_guide_run(const char* bundle_path, const char* instruction, const char* 
     g_guide_script = nil;
     return g_guide_closed_by_grant;
   }
+}
+
+/* The one file watcher: a directory stream with file-level events, filtered to
+ * the path asked for. Globals rather than a handle because the stream lives for
+ * the process - there is no shutdown path that would stop it cleanly. */
+static void (*g_file_event_handler)(void) = NULL;
+static char* g_file_event_target = NULL;
+static FSEventStreamRef g_file_event_stream = NULL;
+static dispatch_queue_t g_file_event_queue = NULL;
+
+static void kx_file_event_callback(ConstFSEventStreamRef stream, void* info, size_t count,
+                                   void* event_paths, const FSEventStreamEventFlags flags[],
+                                   const FSEventStreamEventId ids[]) {
+  (void)stream;
+  (void)info;
+  (void)flags;
+  (void)ids;
+  if (g_file_event_handler == NULL || g_file_event_target == NULL || event_paths == NULL) return;
+
+  char** paths = event_paths;
+  for (size_t i = 0; i < count; ++i) {
+    if (paths[i] != NULL && strcmp(paths[i], g_file_event_target) == 0) {
+      g_file_event_handler();
+      return;
+    }
+  }
+}
+
+bool kx_watch_file(const char* path, void (*handler)(void)) {
+  if (path == NULL || path[0] == '\0' || handler == NULL) return false;
+  if (g_file_event_stream != NULL) return true;
+  if (access(path, F_OK) != 0) return false;
+
+  char* target = strdup(path);
+  char* directory = strdup(path);
+  CFArrayRef directories = NULL;
+  if (target == NULL || directory == NULL) goto fail;
+
+  char* slash = strrchr(directory, '/');
+  if (slash == NULL || slash == directory) goto fail;
+  *slash = '\0';
+  if (access(directory, F_OK) != 0) goto fail;
+
+  CFStringRef directory_string =
+      CFStringCreateWithCString(kCFAllocatorDefault, directory, kCFStringEncodingUTF8);
+  if (directory_string == NULL) goto fail;
+  directories = CFArrayCreate(kCFAllocatorDefault, (const void**)&directory_string, 1,
+                              &kCFTypeArrayCallBacks);
+  CFRelease(directory_string);
+  if (directories == NULL) goto fail;
+
+  FSEventStreamContext context = {0, NULL, NULL, NULL, NULL};
+  g_file_event_stream = FSEventStreamCreate(
+      kCFAllocatorDefault, kx_file_event_callback, &context, directories,
+      kFSEventStreamEventIdSinceNow, 0.1,
+      kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+  CFRelease(directories);
+  directories = NULL;
+  if (g_file_event_stream == NULL) goto fail;
+
+  g_file_event_queue =
+      dispatch_queue_create("org.kdressler.kxdesk.hex-settings", DISPATCH_QUEUE_SERIAL);
+  if (g_file_event_queue == NULL) goto fail;
+  FSEventStreamSetDispatchQueue(g_file_event_stream, g_file_event_queue);
+  if (!FSEventStreamStart(g_file_event_stream)) goto fail;
+
+  g_file_event_target = target;
+  g_file_event_handler = handler;
+  free(directory);
+  return true;
+
+fail:
+  if (directories != NULL) CFRelease(directories);
+  if (g_file_event_stream != NULL) {
+    FSEventStreamRelease(g_file_event_stream);
+    g_file_event_stream = NULL;
+  }
+  free(target);
+  free(directory);
+  g_file_event_target = NULL;
+  g_file_event_handler = NULL;
+  return false;
 }

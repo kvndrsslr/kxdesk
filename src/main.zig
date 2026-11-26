@@ -26,6 +26,7 @@ const exec = @import("exec.zig");
 const grabber = @import("grabber.zig");
 const items_audio = @import("items_audio.zig");
 const items_brew = @import("items_brew.zig");
+const items_hex = @import("items_hex.zig");
 const items_system = @import("items_system.zig");
 const items_yabai = @import("items_yabai.zig");
 const hotkey = @import("hotkey.zig");
@@ -568,6 +569,11 @@ fn runDaemon(init: std.process.Init) !void {
     // The timer is restored whether or not the bar is up: a phase that ran out
     // while this process was not running starts its successor now.
     timer.restore(init.io);
+
+    // Hex rewrites its settings file on every model or language switch; watching
+    // it is what makes the language label an event rather than a poll. A machine
+    // without the file starts nothing here, and declares no item either.
+    if (!probe) items_hex.watch(init.io);
 
     // Applied here as well as by the `apply` command: launchd restarts this agent
     // on its own, and a restarted daemon listens on a new port, so every item's

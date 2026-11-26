@@ -121,6 +121,13 @@ bool kx_which(const char* name, char* out, size_t cap);
 /// is unset, empty, or longer than `cap`.
 bool kx_env(const char* name, char* out, size_t cap);
 
+/// Watch the file at `path` for writes and renames, calling `handler` on a
+/// private queue. The path's directory is watched, so an atomic replacement is
+/// reported as the file's own path. Returns false when the file or its directory
+/// is missing, or no stream could be started; the watcher then lives for the
+/// process and is never stopped.
+bool kx_watch_file(const char* path, void (*handler)(void));
+
 /// Send one message to a unix stream socket and read its reply.
 ///
 /// `request_size` bytes of `request` are written in full, then the write side is

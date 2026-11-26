@@ -151,6 +151,9 @@ fn wire(
     // is one HAL object and one aggregate device carrying it.
     mod.linkFramework("CoreAudio", .{});
     mod.linkFramework("CoreFoundation", .{});
+    // FSEvents, for the file whose changes turn the Hex language label from a
+    // poll into an event.
+    mod.linkFramework("CoreServices", .{});
     // CoreText locates the installed app font; the font itself describes the
     // application -> icon mapping that the helper reads at startup.
     mod.linkFramework("CoreText", .{});

@@ -360,7 +360,7 @@ fn rightItems(c: *sb.Client, io: std.Io, config_input: Config) !void {
     try githubBell(c, config_input);
     try githubTemplate(c, config_input);
     try ternItem(c, config_input);
-    try hexItem(c, config_input);
+    try hexItem(c, io, config_input);
     try neuralwattItem(c, config_input);
     try openrouterItem(c, config_input);
     try opencodeItem(c, config_input);
@@ -660,8 +660,14 @@ fn ternItem(c: *sb.Client, config_input: Config) !void {
 }
 
 /// The Hex item: the app font's `:hex:` mark and the language of the model Hex
-/// has selected, filled in off the item's own clock; see `items_hex.zig`.
-fn hexItem(c: *sb.Client, config_input: Config) !void {
+/// has selected. The language arrives from Hex's settings watcher, with the item's
+/// own clock as fallback; see `items_hex.zig`.
+fn hexItem(c: *sb.Client, io: std.Io, config_input: Config) !void {
+    // A machine without Hex gets no item, and so no clock and no watcher. Removing
+    // here is what makes an uninstall, or a settings file that was never created,
+    // take an item an earlier configuration declared off the bar.
+    if (!items_hex.available(io)) return config.remove(c, "/^hex$/");
+
     try config.declare(c, .{
         .name = items_hex.item,
         .props = config.node(.{
@@ -691,8 +697,9 @@ fn hexItem(c: *sb.Client, config_input: Config) !void {
                 .padding_left = 2,
                 .padding_right = 0,
             },
-            // Nothing but Hex knows that the model - and with it the language -
-            // changed, so the label is polled off this item's own clock.
+            // The clock is the fallback: Hex's settings watcher already posts the
+            // event a model or language switch causes, so this only reconciles a
+            // missed watcher or a Hex that quit.
             .update_freq = 5,
         }),
         .helper = true,

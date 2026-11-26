@@ -199,3 +199,10 @@ pub extern "c" fn kx_guide_run(
     script: ?[*:0]const u8,
     done: ?GuideDone,
 ) bool;
+
+/// A watched file's callback; runs on a queue of its own, so it may post an
+/// event but must not touch the receive loop's state.
+pub const FileEvent = *const fn () callconv(.c) void;
+
+/// Watch `path` for writes and renames; see `src/platform.h`.
+pub extern "c" fn kx_watch_file(path: [*:0]const u8, handler: FileEvent) bool;

@@ -281,6 +281,12 @@ pub const Dispatcher = struct {
             self.brew.request(self.io, items_brew.refresh, .{ self.io, self.gpa, self.store });
             return;
         }
+        // Hex's settings watcher: a model or language switch rewrote the file, so
+        // the label is re-read now rather than at the next tick.
+        if (std.mem.eql(u8, item, items_hex.item)) {
+            self.hex.request(self.io, items_hex.refresh, .{ self.io, self.gpa });
+            return;
+        }
         // An item this build knows nothing about is a client from another
         // version; like an unknown sender, it is ignored.
         if (!std.mem.eql(u8, item, items_yabai.item)) return;
