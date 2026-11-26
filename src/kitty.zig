@@ -148,7 +148,7 @@ pub fn focusedDisplay(
     scratch: std.mem.Allocator,
     buffer: *[max_display_name]u8,
 ) ?Display {
-    const display = (client.focusedDisplay(scratch) catch return null) orelse return null;
+    const display = (client.focusedDisplayId(scratch) catch return null) orelse return null;
     if (!platform.kx_display_name(display, buffer, buffer.len)) return null;
     return .{ .id = display, .name = std.mem.sliceTo(buffer, 0) };
 }

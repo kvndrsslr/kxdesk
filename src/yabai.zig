@@ -148,16 +148,28 @@ pub const Client = struct {
         return self.query([]Window, scratch, &.{ "-m", "query", "--windows" });
     }
 
-    /// The display the focused window is on: the display the user is at, which is
-    /// also the one the bar marks. Null when no window has focus - an empty space
-    /// in front of everything, or a window yabai does not know.
+    /// The id of the display the focused window is on: the display the user is
+    /// at, as the `CGDirectDisplayID` the platform's names and window-server
+    /// lookups are keyed by - not the `display` a window reports, which is the
+    /// display's index. Null when no window has focus - an empty space in front
+    /// of everything, or a window yabai does not know.
     ///
     /// Taken from the window rather than from the display query's own `has-focus`,
     /// which moves in yabai's display focus path and so can name a display whose
     /// window the user has already left.
-    pub fn focusedDisplay(self: *Client, scratch: std.mem.Allocator) !?u32 {
-        for (try self.windows(scratch)) |entry| {
-            if (entry.@"has-focus") return entry.display;
+    pub fn focusedDisplayId(self: *Client, scratch: std.mem.Allocator) !?u32 {
+        const list = try self.windows(scratch);
+        var index: u32 = 0;
+        for (list) |entry| {
+            if (entry.@"has-focus") {
+                index = entry.display;
+                break;
+            }
+        }
+        if (index == 0) return null;
+
+        for (try self.displays(scratch)) |display| {
+            if (display.index == index) return display.id;
         }
         return null;
     }
