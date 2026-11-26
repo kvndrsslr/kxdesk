@@ -18,6 +18,7 @@ const background = @import("background.zig");
 const items_audio = @import("items_audio.zig");
 const items_brew = @import("items_brew.zig");
 const items_github = @import("items_github.zig");
+const items_hex = @import("items_hex.zig");
 const items_tern = @import("items_tern.zig");
 const items_system = @import("items_system.zig");
 const items_usage = @import("items_usage.zig");
@@ -122,6 +123,9 @@ pub const Dispatcher = struct {
     /// The tern item's counts, which the item's own clock asks for; the read
     /// shells out to `tern`, so it runs off the event path like the others.
     tern: background.Slot = .{},
+    /// The Hex item's language, which its own clock asks for; the read shells out
+    /// to Hex's CLI, so it runs off the event path too.
+    hex: background.Slot = .{},
     /// The load graphs' terminal toggle, at most one in flight: a click that
     /// arrives while one runs waits for it rather than racing it.
     terminal: background.Slot = .{},
@@ -199,6 +203,13 @@ pub const Dispatcher = struct {
         // socket rather than a sample, so every event it sends refreshes.
         if (std.mem.eql(u8, name, items_tern.item)) {
             self.tern.request(self.io, items_tern.refresh, .{ self.io, self.gpa });
+            return;
+        }
+
+        // The Hex mark's own clock: the language is Hex's to know, and it answers
+        // from its local API rather than from a sample.
+        if (std.mem.eql(u8, name, items_hex.item)) {
+            self.hex.request(self.io, items_hex.refresh, .{ self.io, self.gpa });
             return;
         }
 

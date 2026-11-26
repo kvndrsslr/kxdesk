@@ -11,6 +11,7 @@ const sb = @import("sb.zig");
 const config = @import("config.zig");
 const style = @import("style.zig");
 const items_audio = @import("items_audio.zig");
+const items_hex = @import("items_hex.zig");
 const items_tern = @import("items_tern.zig");
 const items_system = @import("items_system.zig");
 const items_usage = @import("items_usage.zig");
@@ -359,6 +360,7 @@ fn rightItems(c: *sb.Client, io: std.Io, config_input: Config) !void {
     try githubBell(c, config_input);
     try githubTemplate(c, config_input);
     try ternItem(c, config_input);
+    try hexItem(c, config_input);
     try neuralwattItem(c, config_input);
     try openrouterItem(c, config_input);
     try opencodeItem(c, config_input);
@@ -368,6 +370,9 @@ fn rightItems(c: *sb.Client, io: std.Io, config_input: Config) !void {
     // right side out from its own end, so an item is placed against the one it
     // belongs beside rather than at a position of its own.
     try config.moveAfter(c, items_tern.item, items_usage.opencode_item);
+    // The Hex mark goes beside the Tern mark, on its left: two application marks
+    // in the same corner of the bar rather than one at either end.
+    try config.moveAfter(c, items_hex.item, items_tern.item);
 }
 
 /// The battery as one ring: the charge is its value, the level glyph its marker,
@@ -649,6 +654,46 @@ fn ternItem(c: *sb.Client, config_input: Config) !void {
             // polled - off this item's own clock, which stops while the bar is
             // not drawing it.
             .update_freq = 2,
+        }),
+        .helper = true,
+    }, config_input.helper);
+}
+
+/// The Hex item: the app font's `:hex:` mark and the language of the model Hex
+/// has selected, filled in off the item's own clock; see `items_hex.zig`.
+fn hexItem(c: *sb.Client, config_input: Config) !void {
+    try config.declare(c, .{
+        .name = items_hex.item,
+        .props = config.node(.{
+            .drawing = true,
+            .associated_display = 1,
+            .padding_left = style.item_padding,
+            .padding_right = style.item_padding,
+            .width = "dynamic",
+            .icon = .{
+                .value = ":hex:",
+                .font = style.app(style.hex_mark_size),
+                // The font's glyph cell is wider than the mark's ink and is fixed
+                // for every icon; the label begins at this width, as the Tern
+                // mark's does.
+                .width = style.hex_mark_size,
+                .padding_left = 0,
+                .padding_right = 0,
+                // Dim until Hex answers, which is also the state before the first
+                // refresh has run.
+                .color = config.color(style.dim),
+            },
+            // The label is the selected language, written by the refresh. The slot
+            // is empty until the first answer.
+            .label = .{
+                .value = null,
+                .drawing = true,
+                .padding_left = 2,
+                .padding_right = 0,
+            },
+            // Nothing but Hex knows that the model - and with it the language -
+            // changed, so the label is polled off this item's own clock.
+            .update_freq = 5,
         }),
         .helper = true,
     }, config_input.helper);

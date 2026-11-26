@@ -13,6 +13,7 @@ const hotkey = @import("hotkey.zig");
 const config = @import("config.zig");
 const grabber = @import("grabber.zig");
 const items_audio = @import("items_audio.zig");
+const items_hex = @import("items_hex.zig");
 const items_tern = @import("items_tern.zig");
 const items_system = @import("items_system.zig");
 const items_usage = @import("items_usage.zig");
@@ -1261,6 +1262,39 @@ test "the tern counts take working panes and the attention inbox" {
         \\{"ok":false,"error":"no window"}
     ;
     try std.testing.expectEqual(@as(?u32, null), items_tern.countInbox(arena, not_state));
+}
+
+// `hex status --json` names the selected model's language. An answer with no
+// model, no language or no body at all shows nothing rather than a guess.
+test "the Hex label is the language of the selected model" {
+    const status =
+        \\{"version":4,"status":"status","app_version":"3.5.0","model":{"id":"parakeet_v3","name":"Parakeet v3","language":"de"}}
+    ;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const body = try std.testing.allocator.dupe(u8, status);
+    defer std.testing.allocator.free(body);
+
+    // The body is freed as soon as the CLI's output is read, so the label must
+    // not point into it; clobbering it is what an unowned string would show.
+    const language = items_hex.languageOf(arena, body) orelse return error.LanguageNotRead;
+    @memset(body, 'x');
+    try std.testing.expectEqualStrings("de", language);
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        items_hex.languageOf(arena, "{\"version\":4,\"status\":\"status\",\"model\":null}"),
+    );
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        items_hex.languageOf(arena, "{\"model\":{\"id\":\"parakeet_v3\"}}"),
+    );
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        items_hex.languageOf(arena, "{\"error\":\"Hex isn't running\"}"),
+    );
 }
 
 // An empty message is nothing to report, and it does not disturb what the guard

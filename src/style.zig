@@ -129,6 +129,10 @@ pub const popup_row = .{
 /// square glyph inks here.
 pub const tern_mark_size = 14;
 
+/// The Hex item's mark: the app font's `:hex:` ligature at the same size as the
+/// Tern mark, since both glyphs ink nearly their whole cell.
+pub const hex_mark_size = 14;
+
 /// The box one of the mark's counts is set in, in points: one digit of the small
 /// print and the point of padding the fork keeps around glyph ink - `readoutBox`'s
 /// arithmetic for the shortest reading there is. The counts are set at the box's
