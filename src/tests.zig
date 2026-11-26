@@ -19,6 +19,7 @@ const items_system = @import("items_system.zig");
 const items_usage = @import("items_usage.zig");
 const kitty = @import("kitty.zig");
 const log = @import("log.zig");
+const platform = @import("platform.zig");
 const pomodoro = @import("pomodoro.zig");
 const skhd = @import("skhd");
 const Props = @import("props.zig").Props;
@@ -1295,6 +1296,37 @@ test "the Hex label is the language of the selected model" {
         @as(?[]const u8, null),
         items_hex.languageOf(arena, "{\"error\":\"Hex isn't running\"}"),
     );
+}
+
+// A machine without Hex must not declare the item or start looking for it. The
+// settings file is the signal: no file under HOME means no item.
+test "the Hex item is unavailable without its settings file" {
+    const io = std.testing.io;
+
+    // The suite's other tests read the real HOME; put it back afterwards.
+    var home_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const had_home = platform.kx_env("HOME", &home_buffer, home_buffer.len);
+    var restore_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const restore = if (had_home)
+        std.mem.printSentinel(&restore_buffer, "{s}", .{std.mem.sliceTo(&home_buffer, 0)}, 0) catch null
+    else
+        null;
+    defer if (restore) |path| {
+        _ = setenv("HOME", path.ptr, 1);
+    } else {
+        _ = unsetenv("HOME");
+    };
+
+    var empty_buffer: [64]u8 = undefined;
+    const empty_home = std.mem.printSentinel(
+        &empty_buffer,
+        "/tmp/kxdesk-tests-no-hex-{d}",
+        .{std.c.getpid()},
+        0,
+    ) catch unreachable;
+    _ = setenv("HOME", empty_home.ptr, 1);
+
+    try std.testing.expect(!items_hex.available(io));
 }
 
 // An empty message is nothing to report, and it does not disturb what the guard
