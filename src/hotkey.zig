@@ -356,12 +356,23 @@ pub fn status(arena: std.mem.Allocator) ![]const u8 {
     // The grant is asked separately from the run loop's own view: an engine that
     // never got its tap and one whose grant was given to another build look the
     // same from here, and they are fixed differently.
+    //
+    // Secure Event Input is the third way a key can die with both grants held: the
+    // system withholds every tap's keys while a prompt or a secure field holds it,
+    // so the holder's pid is what distinguishes it from a tap that is not there.
+    var holder_buf: [16]u8 = undefined;
+    const secure_input = if (platform.secureInput()) |held|
+        if (held.holder) |pid| try std.fmt.bufPrint(&holder_buf, "{d}", .{pid}) else "on"
+    else
+        "off";
+
     return arena.print(
-        "hotkey engine: {s} accessibility={s} input_monitoring={s} handled={d} config={s}",
+        "hotkey engine: {s} accessibility={s} input_monitoring={s} secure_input={s} handled={d} config={s}",
         .{
             if (self.running.load(.monotonic)) "running" else "stopped",
             if (platform.kx_ax_trusted()) "granted" else "denied",
             @tagName(platform.inputMonitoring()),
+            secure_input,
             self.handled.load(.monotonic),
             self.config,
         },

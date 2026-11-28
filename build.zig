@@ -147,6 +147,9 @@ fn wire(
         .flags = &.{ "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter" },
     });
     mod.linkFramework("AppKit", .{});
+    // IsSecureEventInputEnabled, the Carbon query behind the hotkey status line's
+    // secure-input state: the one framework that answers it.
+    mod.linkFramework("Carbon", .{});
     // The audio spectrum's tap: a process tap on the machine's own output, which
     // is one HAL object and one aggregate device carrying it.
     mod.linkFramework("CoreAudio", .{});

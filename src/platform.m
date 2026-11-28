@@ -1,9 +1,11 @@
 #import <AppKit/AppKit.h>
 
+#include <Carbon/Carbon.h>
 #include <CoreAudio/AudioHardware.h>
 #include <CoreAudio/AudioHardwareTapping.h>
 #include <CoreAudio/CATapDescription.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CGSession.h>
 #include <CoreServices/CoreServices.h>
 #include <CoreText/CoreText.h>
 #include <IOKit/IOKitLib.h>
@@ -610,6 +612,27 @@ bool kx_request_input_monitoring(void) {
   /* The system's own dialog, blocking until it is answered - which is why the
      daemon asks from a command and never on its startup path. */
   return IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
+}
+
+bool kx_secure_input(uint32_t* pid) {
+  /* While any process holds Secure Event Input, the window server withholds every
+     key event from every event tap - no callback, no error - so a granted tap that
+     is running still sees nothing. The session dictionary names the holder. */
+  *pid = 0;
+  if (!IsSecureEventInputEnabled()) return false;
+
+  CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+  if (session == NULL) return true;
+
+  CFNumberRef holder = CFDictionaryGetValue(session, CFSTR("kCGSSessionSecureInputPID"));
+  if (holder != NULL) {
+    int value = 0;
+    if (CFNumberGetValue(holder, kCFNumberIntType, &value) && value > 0) {
+      *pid = (uint32_t)value;
+    }
+  }
+  CFRelease(session);
+  return true;
 }
 
 void kx_run_loop_run(void) {

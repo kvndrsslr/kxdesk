@@ -78,7 +78,11 @@ for `kxdesk.app`, Accessibility and Input Monitoring, are the whole setup — an
 stopping the daemon gives the keyboard back, because an event tap dies with the
 process that installed it. `kxdesk hotkey grant` asks for the Input Monitoring
 half; `kxdesk hotkey status` says what each grant is, because a tap built without
-it is created and then never sees a key.
+it is created and then never sees a key. It also reports `secure_input`, the one
+state a working tap can still see nothing in: while a password prompt, the lock
+screen or a terminal with secure keyboard entry holds it, macOS withholds every
+key from every tap — the field names the pid holding it (`on` when the session
+names none), or `off`.
 
 An action is a shell command, as in skhd. The one addition is `! ` at the start:
 the rest of the line is a `kxdesk` argv line with the binary name left off, which

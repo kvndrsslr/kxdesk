@@ -152,6 +152,24 @@ pub fn inputMonitoring() InputMonitoring {
 
 extern "c" fn kx_input_monitoring() u8;
 
+/// Secure Event Input, the third state a dead key can be in: while any process
+/// holds it, the system withholds every key event from event taps, so a running
+/// tap with both grants sees nothing. The grants are not why, and a restart is not
+/// the fix - closing the prompt or secure field that holds it is.
+pub const SecureInput = struct {
+    /// The pid the session records as holding it, when it names one.
+    holder: ?u32,
+};
+
+/// What Secure Event Input is doing now; null when it is off.
+pub fn secureInput() ?SecureInput {
+    var pid: u32 = 0;
+    if (!kx_secure_input(&pid)) return null;
+    return .{ .holder = if (pid == 0) null else pid };
+}
+
+extern "c" fn kx_secure_input(pid: *u32) bool;
+
 /// Ask for that grant. The system shows its own dialog and this blocks until it
 /// is answered, so it is called from a command and never on a startup path.
 pub extern "c" fn kx_request_input_monitoring() bool;

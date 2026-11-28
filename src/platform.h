@@ -178,6 +178,12 @@ int64_t kx_unix_reply(
 /// code identity - a rebuild with an ad-hoc signature is exactly that.
 bool kx_ax_trusted(void);
 
+/// Secure Event Input: the session-wide state that withholds every key event from
+/// event taps while any process holds it, so a tap with both grants can still see
+/// nothing. Answers whether it is on, and writes into `pid` the process the session
+/// records as holding it - 0 when the session names none.
+bool kx_secure_input(uint32_t* pid);
+
 /// One event the native window observers report. `kind` is "title" (a window's
 /// title moved, and `window_id` names it), "created" (a window appeared, and
 /// `app_name` names its application) or "changed" (anything else). `window_id` is 0
