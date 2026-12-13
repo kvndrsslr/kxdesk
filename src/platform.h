@@ -327,6 +327,13 @@ bool kx_open_url(const char* url);
 /// could be started.
 bool kx_browser_open(void);
 
+/// Step the keyboard's backlight by `steps` sixteenths - the step the system's own
+/// illumination keys move in - and show the same HUD they do. A step is one of
+/// those key presses, posted: no private framework is involved, so the system's
+/// auto-brightness rule keeps applying. False only when the event could not be
+/// built or posted.
+bool kx_backlight_step(int32_t steps);
+
 /// Put `text` on the general pasteboard, replacing what was on it. Returns
 /// false when the pasteboard could not be written - which is a pasteboard
 /// problem, not a text one: the caller's text is already UTF-8 and NUL

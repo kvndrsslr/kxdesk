@@ -115,6 +115,7 @@ const window_toggles = yabai_ops.hyphenTags(yabai_ops.WindowToggle);
 const applications = yabai_ops.hyphenTags(exec.App);
 const display_indices = [_][]const u8{ "1", "2", "3", "4" };
 const show_desktop_words = [_][]const u8{"show-desktop"};
+const backlight_steps = [_][]const u8{ "up", "down" };
 
 // One argument per word list, shared by the verbs that take it.
 const direction_argument = Arg{
@@ -140,6 +141,13 @@ const focus_argument = Arg{
     .summary = "recent or same-app",
     .source = .fixed,
     .values = &focus_targets,
+};
+
+const backlight_step_argument = Arg{
+    .name = "<step>",
+    .summary = "up or down, a sixteenth at a time",
+    .source = .fixed,
+    .values = &backlight_steps,
 };
 const toggle_argument = Arg{
     .name = "<toggle>",
@@ -230,6 +238,15 @@ pub const all = [_]Command{
             },
         },
         .run = appCommand,
+    },
+
+    // The keyboard's backlight: this keyboard has no keys for it, so the F1/F2
+    // bindings name this instead.
+    .{
+        .name = "backlight",
+        .summary = "step the keyboard's backlight",
+        .args = &.{backlight_step_argument},
+        .run = backlightCommand,
     },
 
     // The other thing a shell knows before the item's own clock does: the badge
@@ -688,6 +705,22 @@ fn hotkeyCommand(context: *Context, args: []const []const u8) ![]const u8 {
     }
     if (std.mem.eql(u8, verb, "grant")) return hotkey.grant();
     return error.UnknownArgument;
+}
+
+/// Step the keyboard's backlight by one of the system's own sixteenths. The
+/// platform posts the illumination key, so the step, the HUD and the
+/// auto-brightness rule are the system's rather than a level set here.
+fn backlightCommand(context: *Context, args: []const []const u8) ![]const u8 {
+    _ = context;
+    const step = if (args.len > 0) args[0] else return error.MissingArgument;
+    const direction: i32 = if (std.mem.eql(u8, step, "up"))
+        1
+    else if (std.mem.eql(u8, step, "down"))
+        -1
+    else
+        return error.UnknownArgument;
+    if (!platform.kx_backlight_step(direction)) return error.BacklightUnavailable;
+    return "";
 }
 
 /// Open one of the applications the bindings open.

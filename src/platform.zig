@@ -116,6 +116,9 @@ pub extern "c" fn kx_dark_mode() bool;
 pub extern "c" fn kx_open_url(url: [*:0]const u8) bool;
 pub extern "c" fn kx_browser_open() bool;
 
+/// Step the keyboard's backlight by `steps` sixteenths; see `src/platform.h`.
+pub extern "c" fn kx_backlight_step(steps: i32) bool;
+
 pub extern "c" fn kx_clipboard_set(text: [*:0]const u8) bool;
 
 /// Whether this process holds the Accessibility grant an event tap needs.

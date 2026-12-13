@@ -10,6 +10,7 @@
 #include <CoreText/CoreText.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/hidsystem/IOHIDLib.h>
+#include <IOKit/hidsystem/ev_keymap.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <SystemConfiguration/SystemConfiguration.h>
@@ -1784,6 +1785,50 @@ bool kx_browser_open(void) {
                   completionHandler:nil];
     return true;
   }
+}
+
+/// Step the keyboard's backlight, one illumination key press per step.
+///
+/// There is no public API for this, and the keyboard has no keys for it either, so
+/// the post is the system's own path: the illumination media key moves the backlight
+/// a sixteenth and shows the HUD, and the system's auto-brightness rule keeps
+/// applying. `CoreBrightness`'s `KeyboardBrightnessClient` could set a level, but it
+/// would skip the HUD and that rule. The marker is the engine's: an action a binding
+/// posted is not a user press, and its tap skips its own events.
+bool kx_backlight_step(int32_t steps) {
+  /* `!skhd`: the event marker the engine in `src/hotkey.zig` checks. */
+  const long long engine_marker = 0x736B6864;
+
+  @autoreleasepool {
+    if (steps == 0) return true;
+
+    const unsigned short key =
+        steps > 0 ? NX_KEYTYPE_ILLUMINATION_UP : NX_KEYTYPE_ILLUMINATION_DOWN;
+    const int32_t presses = steps > 0 ? steps : -steps;
+
+    for (int32_t i = 0; i < presses; i++) {
+      for (int down = 1; down >= 0; down--) {
+        NSEvent* event =
+            [NSEvent otherEventWithType:NSEventTypeSystemDefined
+                               location:NSZeroPoint
+                          modifierFlags:0
+                              timestamp:0
+                           windowNumber:0
+                                context:nil
+                                subtype:NX_SUBTYPE_AUX_CONTROL_BUTTONS
+                                  data1:((long)key << 16) | (down ? 0x0a00 : 0x0b00)
+                                  data2:-1];
+        if (event == nil) return false;
+
+        CGEventRef cg_event = [event CGEvent];
+        if (cg_event == NULL) return false;
+        CGEventSetIntegerValueField(cg_event, kCGEventSourceUserData, engine_marker);
+        CGEventPost(kCGHIDEventTap, cg_event);
+      }
+    }
+  }
+
+  return true;
 }
 
 bool kx_clipboard_set(const char* text) {
