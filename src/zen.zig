@@ -20,6 +20,7 @@ const kept = [_][]const u8{
     "github.template",
     "neuralwatt.",
     "opencode-go.",
+    "omp-pass.",
     "system.yabai",
 };
 

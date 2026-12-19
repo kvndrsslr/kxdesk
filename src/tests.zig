@@ -624,6 +624,63 @@ test "the Go item's face is the tightest window, the month's ring, and spent" {
     }) == null);
 }
 
+test "the omp pass face reads its two windows like the Go ring" {
+    const room = items_usage.ompPassFace(.{
+        .{ .usedFraction = 0.14 },
+        .{ .usedFraction = 0.64 },
+    }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(f64, 64), room.label);
+    try std.testing.expectEqual(@as(f64, 64), room.ring);
+    try std.testing.expect(!room.spent);
+
+    // The tighter window is the number under the mark even when it is not the
+    // week the ring carries, and either window at its limit is spent.
+    const tight = items_usage.ompPassFace(.{
+        .{ .usedFraction = 1 },
+        .{ .usedFraction = 0.2 },
+    }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(f64, 100), tight.label);
+    try std.testing.expectEqual(@as(f64, 20), tight.ring);
+    try std.testing.expect(tight.spent);
+
+    // A gauge without its fraction is not an unspent one.
+    try std.testing.expect(items_usage.ompPassFace(.{ .{}, .{ .usedFraction = 0.2 } }) == null);
+}
+
+test "an omp pass row floors its fraction to a tenth and counts down from Unix seconds" {
+    var buffer: [64]u8 = undefined;
+    const rolling = items_usage.omp_pass_rows[0];
+    const noon = 20716 * std.time.s_per_day + 12 * std.time.s_per_hour;
+
+    try std.testing.expectEqualStrings(
+        "5h 14% · resets in 2h 30m",
+        try items_usage.ompPassRow(&buffer, rolling, 0.14, noon + 2 * std.time.s_per_hour + 30 * std.time.s_per_min, noon),
+    );
+
+    // Stencil Cloud sends a fraction: a tenth shows when it is not whole, and a
+    // window that has not reached its limit never floors up to one hundred.
+    try std.testing.expectEqualStrings(
+        "5h 0.8%",
+        try items_usage.ompPassRow(&buffer, rolling, 0.0083, null, noon),
+    );
+    try std.testing.expectEqualStrings(
+        "5h 99.9%",
+        try items_usage.ompPassRow(&buffer, rolling, 0.9999, 0, noon),
+    );
+    try std.testing.expectEqualStrings(
+        "5h 100%",
+        try items_usage.ompPassRow(&buffer, rolling, 1, null, noon),
+    );
+}
+
+test "only a Go subscription refusal takes its item off the bar" {
+    try std.testing.expect(items_usage.noSubscription(401));
+    try std.testing.expect(items_usage.noSubscription(403));
+    for ([_]u16{ 200, 204, 400, 429, 500, 503 }) |status| {
+        try std.testing.expect(!items_usage.noSubscription(status));
+    }
+}
+
 test "the Go ring's colour: the month's brackets, and red once anything is spent" {
     const cases = [_]struct { monthly: f64, color: theme.Color }{
         .{ .monthly = 0, .color = theme.green },
@@ -725,6 +782,7 @@ test "a provider item is drawn only while its token is in the store" {
     try std.testing.expect(!items_usage.configured(io, &db, "neuralwatt"));
     try std.testing.expect(!items_usage.configured(io, &db, "openrouter"));
     try std.testing.expect(!items_usage.configured(io, &db, "opencode-go"));
+    try std.testing.expect(!items_usage.configured(io, &db, "omp-pass"));
     try std.testing.expect(items_usage.configured(io, &db, "brew"));
     try std.testing.expect(items_usage.configured(io, &db, "opencode-go.rolling"));
 
@@ -736,6 +794,11 @@ test "a provider item is drawn only while its token is in the store" {
 
     try db.setText(io, "neuralwatt.token", "  \t ");
     try std.testing.expect(!items_usage.configured(io, &db, "neuralwatt"));
+
+    try db.setText(io, "omp-pass.token", "sk-omp-test");
+    try std.testing.expect(items_usage.configured(io, &db, "omp-pass"));
+    try std.testing.expect(items_usage.configured(io, &db, "omp-pass.weekly7d"));
+    try std.testing.expect(!items_usage.configured(io, &db, "openrouter"));
 }
 
 test "zen keeps the collapsed bar's furniture and hides the rest" {
@@ -758,6 +821,8 @@ test "zen keeps the collapsed bar's furniture and hides the rest" {
     // the popup and only while it is open, while the item is content zen hides.
     try std.testing.expect(zen.isKept("opencode-go.monthly"));
     try std.testing.expect(!zen.isKept("opencode-go"));
+    try std.testing.expect(zen.isKept("omp-pass.weekly7d"));
+    try std.testing.expect(!zen.isKept("omp-pass"));
 }
 
 test "wm is validated by the registry's own description of it" {

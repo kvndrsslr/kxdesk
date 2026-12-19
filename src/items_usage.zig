@@ -1,11 +1,12 @@
 //! Provider usage: what is left on NeuralWatt and on OpenRouter, and how much of
-//! the OpenCode Go subscription is spent.
+//! the OpenCode Go and omp pass subscriptions is spent.
 //!
-//! One background task fetches all three through the system's `curl`, on the brew
+//! One background task fetches all four through the system's `curl`, on the brew
 //! item's slow cadence: what is left changes only when you spend.
 //!
 //! A provider whose token is not in the store is not drawn at all; the bar shows
-//! each balance, the tightest Go window, and OpenRouter's balance alone.
+//! each balance, each subscription's tightest window, and OpenRouter's balance
+//! alone.
 
 const std = @import("std");
 
@@ -22,6 +23,7 @@ const theme = @import("theme.zig");
 pub const neuralwatt_item = "neuralwatt";
 pub const openrouter_item = "openrouter";
 pub const opencode_item = "opencode-go";
+pub const omp_pass_item = "omp-pass";
 
 /// Where a click goes: each provider's own usage page.
 pub const neuralwatt_url = "https://portal.neuralwatt.com/dashboard/usage";
@@ -29,6 +31,9 @@ pub const openrouter_url = "https://openrouter.ai/activity";
 /// The console rather than the plan's own page: the console is where the three
 /// windows are drawn, and the plan page is only what they are bought against.
 pub const opencode_url = "https://opencode.ai/auth";
+/// Stencil Cloud's console is where the omp pass windows and their resets are
+/// drawn.
+pub const omp_pass_url = "https://cloud.stencil.so/";
 
 /// Where the tokens are read from, so replacing one takes effect at the next
 /// refresh rather than at the next restart. The daemon runs under launchd and
@@ -38,6 +43,9 @@ const openrouter_token_key = "openrouter.token";
 /// The key the Go subscription hands out, which is not the Zen one: only this
 /// key is answered by the usage endpoint below.
 const opencode_token_key = "opencode-go.token";
+/// Stencil Cloud's console issues the personal `sk-omp-…` keys; the pass is
+/// billed through the same account.
+const omp_pass_token_key = "omp-pass.token";
 
 const neuralwatt_quota_url = "https://api.neuralwatt.com/v1/quota";
 const neuralwatt_summary_url = "https://api.neuralwatt.com/v1/usage/summary";
@@ -47,6 +55,10 @@ const openrouter_credits_url = "https://openrouter.ai/api/v1/credits";
 /// estimate. It answers `{usage: {rolling, weekly, monthly}}`, each window a
 /// share of its own limit and the instant it resets.
 const opencode_usage_url = "https://opencode.ai/zen/go/v1/usage";
+/// Stencil Cloud's usage endpoint, as the omp CLI itself polls it. It answers
+/// the omp pass plan and its two opaque window gauges (`rolling5h`, `weekly7d`)
+/// as used fractions of one, each with the Unix second it resets.
+const omp_pass_usage_url = "https://cloud.stencil.so/v1/usage";
 
 /// How long one request may take. Both APIs answer in a fraction of a second; a
 /// timeout is there so a connection that hangs cannot hold the task open.
@@ -124,6 +136,14 @@ pub const opencode_rows = [_]Row{
     .{ .suffix = "monthly", .label = "month" },
 };
 
+/// omp pass's two windows, in the order Stencil Cloud reports them: five rolling
+/// hours and the week, each a share of its own limit. The suffix is the field's
+/// name in the response and the label is the compact word the popup prints.
+pub const omp_pass_rows = [_]Row{
+    .{ .suffix = "rolling5h", .label = "5h" },
+    .{ .suffix = "weekly7d", .label = "week" },
+};
+
 /// One provider's bar item: its name, where a click goes, the colour its icon and
 /// its popup rows carry, and the windows its popup shows.
 pub const Provider = struct {
@@ -168,6 +188,14 @@ pub const providers = [_]Provider{
         .rows = &opencode_rows,
         .ringed = true,
     },
+    .{
+        .item = omp_pass_item,
+        .url = omp_pass_url,
+        .token_key = omp_pass_token_key,
+        .color = omp_pass_color,
+        .rows = &omp_pass_rows,
+        .ringed = true,
+    },
 };
 
 /// The provider a bar item stands for, or null for any other item: what a click
@@ -179,12 +207,13 @@ pub fn providerFor(item: []const u8) ?*const Provider {
     return null;
 }
 
-/// The colours the three items carry, so they are told apart at a glance.
+/// The colours the four items carry, so they are told apart at a glance.
 const neuralwatt_color = theme.green;
 const openrouter_color = theme.aqua;
 const opencode_color = theme.orange;
+const omp_pass_color = theme.blue;
 
-/// Refresh every provider: both balances, and the Go plan's windows.
+/// Refresh every provider: both balances and both subscriptions' windows.
 pub fn refresh(io: std.Io, gpa: std.mem.Allocator, store: *state.Store) anyerror!void {
     const started_at = now(io);
     if (last_refresh != 0 and started_at - last_refresh < floor_seconds) return;
@@ -204,9 +233,18 @@ pub fn refresh(io: std.Io, gpa: std.mem.Allocator, store: *state.Store) anyerror
         log.warn("openrouter usage: {s}", .{@errorName(err)});
         stale(&client, openrouter_item) catch {};
     };
-    updateOpencode(io, gpa, store, &client) catch |err| {
-        log.warn("opencode-go usage: {s}", .{@errorName(err)});
-        stale(&client, opencode_item) catch {};
+    updateOpencode(io, gpa, store, &client) catch |err| switch (err) {
+        // No active Go subscription is not a failed refresh: there is no plan
+        // to meter, so its item comes off the bar instead of sitting there dim.
+        error.NoSubscription => hide(&client, opencode_item) catch {},
+        else => {
+            log.warn("opencode-go usage: {s}", .{@errorName(err)});
+            stale(&client, opencode_item) catch {};
+        },
+    };
+    updateOmpPass(io, gpa, store, &client) catch |err| {
+        log.warn("omp-pass usage: {s}", .{@errorName(err)});
+        stale(&client, omp_pass_item) catch {};
     };
 }
 
@@ -232,7 +270,7 @@ fn updateNeuralwatt(
             credits_remaining_usd: f64 = 0,
         } = .{},
     };
-    const body = try fetch(io, arena, neuralwatt_quota_url, token);
+    const body = try fetchOk(io, arena, neuralwatt_quota_url, token);
     const quota = std.json.parseFromSliceLeaky(Quota, arena, body, .{
         .ignore_unknown_fields = true,
     }) catch return error.UnreadableResponse;
@@ -273,7 +311,7 @@ fn updateOpenrouter(
             total_usage: f64 = 0,
         } = .{},
     };
-    const body = try fetch(io, arena, openrouter_credits_url, token);
+    const body = try fetchOk(io, arena, openrouter_credits_url, token);
     const credits = std.json.parseFromSliceLeaky(Credits, arena, body, .{
         .ignore_unknown_fields = true,
     }) catch return error.UnreadableResponse;
@@ -313,7 +351,12 @@ fn updateOpencode(
             monthly: Window = .{},
         } = .{},
     };
-    const body = try fetch(io, arena, opencode_usage_url, token);
+    const response = try fetch(io, arena, opencode_usage_url, token);
+    if (noSubscription(response.status)) {
+        reportRefusal(opencode_usage_url, std.mem.trim(u8, response.body, " \r\n"));
+        return error.NoSubscription;
+    }
+    const body = try accepted(response, opencode_usage_url);
     const parsed = std.json.parseFromSliceLeaky(Usage, arena, body, .{
         .ignore_unknown_fields = true,
     }) catch return error.UnreadableResponse;
@@ -344,11 +387,61 @@ fn updateOpencode(
     }, &opencode_rows, &texts);
 }
 
-/// What the Go item says on its own line, read off its three windows.
+/// omp pass: the share of its tightest window under the Stencil mark, the week's
+/// own share on the ring, and both windows on hover.
+fn updateOmpPass(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    store: *state.Store,
+    client: *sb.Client,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var token_buffer: [token_bytes]u8 = undefined;
+    const token = readToken(io, &token_buffer, store, omp_pass_token_key) orelse
+        return hide(client, omp_pass_item);
+    const when = now(io);
+
+    const Usage = struct {
+        windows: struct {
+            rolling5h: Gauge = .{},
+            weekly7d: Gauge = .{},
+        } = .{},
+    };
+    const body = try fetchOk(io, arena, omp_pass_usage_url, token);
+    const parsed = std.json.parseFromSliceLeaky(Usage, arena, body, .{
+        .ignore_unknown_fields = true,
+    }) catch return error.UnreadableResponse;
+
+    const gauges = [_]Gauge{ parsed.windows.rolling5h, parsed.windows.weekly7d };
+    const reading = ompPassFace(gauges) orelse return error.UnreadableResponse;
+
+    var text_buffers: [omp_pass_rows.len][64]u8 = undefined;
+    var texts: [omp_pass_rows.len][]const u8 = undefined;
+    for (gauges, omp_pass_rows, &text_buffers, &texts) |gauge, row, *buffer, *text| {
+        const fraction = gauge.usedFraction orelse return error.UnreadableResponse;
+        text.* = try ompPassRow(buffer, row, fraction, gauge.resetsAt, when);
+    }
+
+    var percent_buffer: [32]u8 = undefined;
+    try publish(client, omp_pass_item, .{
+        .label = try percentText(&percent_buffer, reading.label),
+        .mark_color = if (reading.spent) theme.red else omp_pass_color,
+        .label_drawn = !reading.spent,
+        .ring = .{
+            .share = @min(@max(reading.ring, 0), full_percent) / full_percent,
+            .color = ringColor(reading.spent, reading.ring),
+        },
+    }, &omp_pass_rows, &texts);
+}
+
+/// What a ringed subscription item says on its own line, read off its windows.
 pub const Face = struct {
     /// The tightest window's share, which is the number under the icon.
     label: f64,
-    /// The month's share, which is what the ring is filled to.
+    /// The longest window's share, which is what the ring is filled to.
     ring: f64,
     /// Whether any window is at its limit. That drops the label - the ring is
     /// still worth reading, and the number would only repeat it - and reddens the
@@ -377,14 +470,14 @@ pub fn face(windows: [opencode_rows.len]Window) ?Face {
     return .{ .label = tightest, .ring = monthly, .spent = spent };
 }
 
-/// The ring's colour: the red of a plan that is spent, and otherwise the month's
-/// own bracket - green while half the month is left, yellow to four fifths,
-/// orange past that. The month at its limit is spent too, so the top bracket is
-/// the eighty-to-ninety-nine range the red does not cover.
-pub fn ringColor(spent: bool, monthly: f64) theme.Color {
+/// The ring's colour: the red of a plan that is spent, and otherwise the longer
+/// window's own bracket - green while half of it is left, yellow to four fifths,
+/// orange past that. The longer window at its limit is spent too, so the top
+/// bracket is the eighty-to-ninety-nine range the red does not cover.
+pub fn ringColor(spent: bool, longer: f64) theme.Color {
     if (spent) return theme.red;
-    if (monthly < 50) return theme.green;
-    if (monthly < 80) return theme.yellow;
+    if (longer < 50) return theme.green;
+    if (longer < 80) return theme.yellow;
     return theme.orange;
 }
 
@@ -400,6 +493,36 @@ pub const Window = struct {
     resetsAt: ?[]const u8 = null,
 };
 
+/// One omp pass window as Stencil Cloud reports it: the share of its own limit
+/// that is spent (`usedFraction`, from zero to one) and the Unix second it
+/// resets. Null rather than zero for a window the endpoint leaves out: a window
+/// it says nothing about is not an unspent one.
+pub const Gauge = struct {
+    usedFraction: ?f64 = null,
+    resetsAt: ?i64 = null,
+};
+
+/// Read omp pass's two gauges - in `omp_pass_rows` order - into the ringed
+/// item's own line. `Face.label` is the tightest window's share in percent and
+/// `Face.ring` is the longer, weekly window's share, which the ring carries.
+pub fn ompPassFace(windows: [omp_pass_rows.len]Gauge) ?Face {
+    var tightest: f64 = 0;
+    var weekly: f64 = 0;
+    var spent = false;
+
+    for (windows, 0..) |window, index| {
+        const fraction = window.usedFraction orelse return null;
+        if (!std.math.isFinite(fraction)) return null;
+        const percent = @max(0, fraction) * full_percent;
+        tightest = @max(tightest, percent);
+        spent = spent or percent >= full_percent;
+        // The week is the last of the two, and the window the ring carries.
+        if (index == windows.len - 1) weekly = percent;
+    }
+
+    return .{ .label = tightest, .ring = weekly, .spent = spent };
+}
+
 /// What one Go popup row says: the window, the share of it that is spent, and -
 /// when the endpoint's instant can be read - how long is left of it.
 pub fn opencodeRow(
@@ -411,19 +534,60 @@ pub fn opencodeRow(
 ) ![]const u8 {
     var percent_buffer: [32]u8 = undefined;
     const spent = try shareText(&percent_buffer, percent);
-
     const reset = if (resets_at) |stamp| parseInstant(stamp) else null;
-    const instant = reset orelse return std.fmt.bufPrint(buffer, "{s} {s}", .{ row.label, spent });
+    return windowRow(buffer, row, spent, reset, when);
+}
+
+/// What one omp pass popup row says: the window, the share of it that is spent,
+/// and - when the endpoint gives a reset instant - how long is left of it.
+pub fn ompPassRow(
+    buffer: []u8,
+    row: Row,
+    fraction: f64,
+    resets_at: ?i64,
+    when: i64,
+) ![]const u8 {
+    var percent_buffer: [32]u8 = undefined;
+    const spent = try fractionText(&percent_buffer, fraction);
+    const reset = if (resets_at) |stamp| (if (stamp > 0) stamp else null) else null;
+    return windowRow(buffer, row, spent, reset, when);
+}
+
+/// One row's label and share, followed by the countdown when the reset instant
+/// can be read.
+fn windowRow(
+    buffer: []u8,
+    row: Row,
+    share: []const u8,
+    instant: ?i64,
+    when: i64,
+) ![]const u8 {
+    const reset = instant orelse return std.fmt.bufPrint(buffer, "{s} {s}", .{ row.label, share });
 
     var countdown_buffer: [24]u8 = undefined;
-    const left = try countdown(&countdown_buffer, instant - when);
-    return std.fmt.bufPrint(buffer, "{s} {s} · resets in {s}", .{ row.label, spent, left });
+    const left = try countdown(&countdown_buffer, reset - when);
+    return std.fmt.bufPrint(buffer, "{s} {s} · resets in {s}", .{ row.label, share, left });
 }
 
 /// A share of a limit, as the endpoint reports it: whole percents, with a decimal
 /// only if it ever sends one.
 fn shareText(buffer: []u8, percent: f64) ![]const u8 {
     return std.fmt.bufPrint(buffer, "{d}%", .{percent});
+}
+
+/// A share of a limit as a percent, from the fraction Stencil Cloud reports:
+/// floored to a tenth so a window that has not reached its limit never reads as
+/// if it had, and trimmed to whole percents when the tenth is zero.
+fn fractionText(buffer: []u8, fraction: f64) ![]const u8 {
+    return percentText(buffer, @max(0, fraction) * full_percent);
+}
+
+/// A percent as the omp pass items print it: tenths floored, whole percents
+/// trimmed of their `.0`.
+fn percentText(buffer: []u8, percent: f64) ![]const u8 {
+    const tenths: i64 = @intFromFloat(@floor(@max(0, percent) * 10 + 1e-9));
+    if (@rem(tenths, 10) == 0) return std.fmt.bufPrint(buffer, "{d}%", .{@divTrunc(tenths, 10)});
+    return std.fmt.bufPrint(buffer, "{d}.{d}%", .{ @divTrunc(tenths, 10), @rem(tenths, 10) });
 }
 
 /// How long is left of a window, in the two coarsest units that describe it: days
@@ -532,7 +696,7 @@ fn summaryWindow(
             total_cost_usd: f64 = 0,
         } = .{},
     };
-    const body = try fetch(io, arena, url, token);
+    const body = try fetchOk(io, arena, url, token);
     const summary = std.json.parseFromSliceLeaky(Summary, arena, body, .{
         .ignore_unknown_fields = true,
     }) catch return error.UnreadableResponse;
@@ -698,10 +862,17 @@ pub fn configured(io: std.Io, store: *state.Store, item: []const u8) bool {
     return readToken(io, &buffer, store, provider.token_key) != null;
 }
 
-/// One HTTPS GET, through the system's `curl`.
+/// One HTTPS GET, through the system's `curl`, with the HTTP status kept.
 ///
-/// The response body is owned by the caller's arena.
-fn fetch(io: std.Io, arena: std.mem.Allocator, url: []const u8, token: []const u8) ![]const u8 {
+/// The status travels with the body so a caller can tell a refusal that means
+/// "no subscription" from one that is only a failed refresh. The body is owned
+/// by the caller's arena.
+const Fetch = struct {
+    status: u16,
+    body: []const u8,
+};
+
+fn fetch(io: std.Io, arena: std.mem.Allocator, url: []const u8, token: []const u8) !Fetch {
     const curl = try exec.path(arena, "curl");
 
     var header_buffer: [512]u8 = undefined;
@@ -710,14 +881,16 @@ fn fetch(io: std.Io, arena: std.mem.Allocator, url: []const u8, token: []const u
     const result = std.process.run(arena, io, .{
         .argv = &.{
             curl,
-            // A 4xx is an answer rather than a silence, and its body says which.
             "--silent",
             "--show-error",
-            "--fail-with-body",
             "--max-time",
             request_timeout_seconds,
             "--header",
             authorization,
+            // The status is written after the body so a refusal body is still
+            // available to say which refusal it was.
+            "--write-out",
+            "\n%{http_code}",
             url,
         },
     }) catch return error.RequestFailed;
@@ -726,15 +899,37 @@ fn fetch(io: std.Io, arena: std.mem.Allocator, url: []const u8, token: []const u
         .exited => |status| status == 0,
         else => false,
     };
-    if (!succeeded) {
-        reportRefusal(url, std.mem.trim(u8, result.stdout, " \r\n"));
+    if (!succeeded) return error.RequestFailed;
+
+    const printed = std.mem.trimEnd(u8, result.stdout, "\r\n");
+    const separator = std.mem.lastIndexOfScalar(u8, printed, '\n') orelse return error.RequestFailed;
+    const status = std.fmt.parseInt(u16, printed[separator + 1 ..], 10) catch return error.RequestFailed;
+    if (status == 0) return error.RequestFailed;
+    return .{ .status = status, .body = printed[0..separator] };
+}
+
+/// The body of a 2xx answer, or a refusal logged with the provider's words.
+fn accepted(response: Fetch, url: []const u8) ![]const u8 {
+    if (response.status < 200 or response.status >= 300) {
+        reportRefusal(url, std.mem.trim(u8, response.body, " \r\n"));
         return error.RequestRefused;
     }
-
     // An answer that arrived is worth saying so: the next refusal is reported even
     // if it is the same one as before.
     refusal.clear();
-    return result.stdout;
+    return response.body;
+}
+
+/// One answer the caller wants only when it succeeded.
+fn fetchOk(io: std.Io, arena: std.mem.Allocator, url: []const u8, token: []const u8) ![]const u8 {
+    return accepted(try fetch(io, arena, url, token), url);
+}
+
+/// Whether an OpenCode Go usage refusal says there is no active subscription to
+/// meter. The endpoint answers 401 for an invalid key and 403 for a key without
+/// a Go plan; every other failure leaves the last reading dimmed on the bar.
+pub fn noSubscription(status: u16) bool {
+    return status == 401 or status == 403;
 }
 
 /// The last refusal reported: a token that is wrong, or a plan that has run out,

@@ -364,6 +364,7 @@ fn rightItems(c: *sb.Client, io: std.Io, config_input: Config) !void {
     try neuralwattItem(c, config_input);
     try openrouterItem(c, config_input);
     try opencodeItem(c, config_input);
+    try ompPassItem(c, config_input);
     try usageRows(c);
     try pomodoroItem(c, config_input);
     // The tern mark goes beside the plan item, on its left: the bar lays the
@@ -373,6 +374,9 @@ fn rightItems(c: *sb.Client, io: std.Io, config_input: Config) !void {
     // The Hex mark goes beside the Tern mark, on its left: two application marks
     // in the same corner of the bar rather than one at either end.
     try config.moveAfter(c, items_hex.item, items_tern.item);
+    // The omp pass ring goes beside the Go ring, on its right: the two
+    // subscriptions show the same kind of reading side by side.
+    try config.move(c, items_usage.omp_pass_item, items_usage.opencode_item);
 }
 
 /// The battery as one ring: the charge is its value, the level glyph its marker,
@@ -792,6 +796,53 @@ fn opencodeItem(c: *sb.Client, config_input: Config) !void {
                     // The ink box and the font's ascent and descent leave the ring's
                     // own centring 3.5 points left of centre and 2 above it, whole
                     // points being what the fork takes; measured against the font.
+                    .x_offset = 3,
+                    .y_offset = 0,
+                },
+            },
+            .label = .{ .value = "?", .padding_left = 2 },
+        }),
+        .helper = true,
+        .events = &.{ .@"mouse.entered", .@"mouse.exited", .@"mouse.exited.global", .@"mouse.clicked" },
+    }, config_input.helper);
+}
+
+/// How much of the omp pass subscription is spent; its number is the tighter
+/// of the two windows Stencil Cloud reports.
+fn ompPassItem(c: *sb.Client, config_input: Config) !void {
+    // The daemon colours this item's mark on the ring's marker, not on an icon,
+    // which only works while the item is a ring.
+    comptime std.debug.assert(items_usage.providerFor(items_usage.omp_pass_item).?.ringed);
+
+    try config.declare(c, .{
+        .kind = .ring,
+        .name = items_usage.omp_pass_item,
+        .width = style.ring_diameter,
+        .props = config.node(.{
+            .drawing = false,
+            .associated_display = 1,
+            .padding_left = style.item_padding,
+            .padding_right = style.item_padding,
+            .width = "dynamic",
+            // The mark is the ring's own marker, because an item draws its icon
+            // *before* its ring; the empty assignment clears an earlier icon.
+            .icon = .{ .value = "", .padding_left = 0, .padding_right = 0 },
+            .ring = .{
+                // Only the start: the colour and the share are the daemon's, from the week's usage.
+                .color = config.color(theme.green),
+                .track_color = style.ring_track,
+                .width = style.ring_diameter,
+                .line_width = style.ring_line_width,
+                .marker = .{
+                    // Stencil's pen-through-layers mark, from stencil.so; the app
+                    // font spells the ligature after the brand.
+                    .value = ":stencil:",
+                    .position = "center",
+                    // Twelve points tall in a twenty-point ring: the mark's own
+                    // narrower box leaves air on every side of its ink.
+                    .font = style.app(12),
+                    // The ink is centred in the font's em like the Go mark's, so
+                    // the ring's own centring leaves it the same nudge.
                     .x_offset = 3,
                     .y_offset = 0,
                 },
