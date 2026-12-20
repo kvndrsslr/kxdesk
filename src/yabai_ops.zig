@@ -231,8 +231,12 @@ pub fn switchWorkspace(context: *Context, args: []const []const u8) anyerror![]c
 /// and does not shift as focus moves. Minimized windows are left out, as yabai
 /// leaves them out of the tree by untiling them; so is anything not a real
 /// window (`yabai.isRealWindow`), because yabai lists an auxiliary or roleless
-/// window among the space's own and refuses to focus it. The focused window is
-/// the last candidate, so a space with one window re-raises it; a space with
+/// window among the space's own and refuses to focus it. A window on the visible
+/// space that yabai reports as not visible (`!is-visible`, the `is-visible` flag
+/// only says false for a hidden window when its space is displayed) is ordered
+/// out by its application - IINA's Open URL panel and cached idle windows are
+/// kept in the space's list that way - and cannot take focus. The focused window
+/// is the last candidate, so a space with one window re-raises it; a space with
 /// nothing focusable does nothing and still succeeds.
 pub fn cycleSpaceWindows(context: *Context, args: []const []const u8) anyerror![]const u8 {
     const arena = context.arena;
@@ -266,6 +270,7 @@ pub fn cycleSpaceWindows(context: *Context, args: []const []const u8) anyerror![
 
         const window = windows[position];
         if (!yabai.isRealWindow(window) or window.@"is-minimized") continue;
+        if (!window.@"is-visible") continue;
         if (focusWindow(arena, context.yabai, window.id)) return "";
     }
     return "";

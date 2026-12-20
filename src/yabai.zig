@@ -61,6 +61,11 @@ pub const Window = struct {
     @"has-focus": bool = false,
     @"is-minimized": bool = false,
     @"is-hidden": bool = false,
+    /// yabai's own visibility: ordered in, not minimized, app not hidden and the
+    /// window's space is displayed. False for a standard window its application
+    /// has ordered out (IINA's Open URL panel and idle cached windows), which
+    /// yabai still lists in the space's window array.
+    @"is-visible": bool = false,
     @"is-sticky": bool = false,
     @"is-floating": bool = false,
     @"has-parent-zoom": bool = false,

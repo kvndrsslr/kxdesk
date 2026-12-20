@@ -117,8 +117,10 @@ pub const Updater = struct {
             return;
         };
         // The cheap path must agree with the full one: a window the strips leave
-        // out may not put its app and title back on its display.
-        if (!drawn(window)) return;
+        // out may not put its app and title back on its display. A window on a
+        // visible space that yabai reports as not visible is ordered out (see
+        // drawnInSpace): it owns no front-app label.
+        if (!drawn(window) or !window.@"is-visible") return;
         const arrangement = try self.displayArrangement();
         const display = arrangement.get(window.display) orelse {
             self.stale = true;
@@ -345,6 +347,18 @@ fn drawn(window: yabai.Window) bool {
     return yabai.isRealWindow(window) and !window.@"is-minimized" and !window.@"is-hidden";
 }
 
+/// Whether a window yabai keeps in a visible space's list is ordered out by its
+/// application and so is never on screen. IINA's Open URL panel and its cached
+/// idle player windows are standard windows held with `releasedWhenClosed="NO"`:
+/// yabai still reports them in the space's list, but with `is-visible` false
+/// while the space is displayed. Windows on spaces that are not displayed also
+/// read `is-visible` false - yabai's flag includes the space's own visibility -
+/// so the space has to be visible for the flag to mean anything.
+fn orderedOutInVisibleSpace(window: yabai.Window, space: ?yabai.Space) bool {
+    const visible_space = if (space) |s| s.@"is-visible" else false;
+    return visible_space and !window.@"is-visible";
+}
+
 /// Derived per-space state: which windows are on which space and what each space
 /// strip renders as.
 const Layout = struct {
@@ -435,6 +449,7 @@ const Layout = struct {
             else
                 window.space;
             if (space_index == 0 or space_index >= head.len) continue;
+            if (orderedOutInVisibleSpace(window, layout.space_of(space_index))) continue;
 
             const icon = app_icon_map.lookup(window.app).ligature;
             if (head[space_index] == null) {
@@ -467,6 +482,7 @@ const Layout = struct {
         for (windows, 0..) |window, index| {
             if (!window.@"has-focus") continue;
             if (!drawn(window)) continue;
+            if (orderedOutInVisibleSpace(window, layout.space_of(window.space))) continue;
 
             layout.focused_space = window.space;
 
