@@ -72,7 +72,10 @@ const settings = [_][]const u8{
     "mouse_follows_focus",         "off",
     "focus_follows_mouse",         "off",
     "window_placement",            "second_child",
-    "window_shadow",               "off",
+    // No `window_shadow`: turning it off needs yabai's scripting-addition, and
+    // on a machine that does not load it yabai rejects the whole config batch
+    // ("could not change shadow of every window due to an error with the
+    // scripting-addition"), so apply-settings never reached the rules.
     "skip_window_focus_animation", "on",
     "window_opacity",              "off",
     "active_window_opacity",       "0.97",
