@@ -28,6 +28,12 @@ const managed_rules = [_][]const []const u8{
     &.{ "-m", "rule", "--add", "label=sticky topmost apps", "manage=off", "sticky=on", "app=^System Settings|Vitamin-R 3|Wally|ColorSlurp$" },
     &.{ "-m", "rule", "--add", "label=video and gaming apps in pip mode", "manage=off", "sticky=on", "opacity=1.0", "app=^VLC|mpv$|^(Riot Client)|(League Client)|(League of)|(League Of)" },
     &.{ "-m", "rule", "--add", "label=Teams Notifications", "app=^Microsoft Teams$", "title=^Microsoft Teams Notification$", "manage=off" },
+    // IINA's Open URL loading panel (OpenURLWindowController.xib, title "Window",
+    // frameAutosaveName IINAOpenURLWindow) is shown while any network URL resolves
+    // and then ordered out but never released (releasedWhenClosed="NO"), so yabai
+    // keeps listing it as a hidden space window and SketchyBar draws an extra app
+    // icon for it. It is IINA's own window, not a plugin's.
+    &.{ "-m", "rule", "--add", "label=IINA Open URL panel", "app=^IINA$", "title=^Window$", "manage=off" },
     &.{ "-m", "rule", "--add", "label=slack and kitty on display 3", "app=^(Slack|kitty)$", "display=^3" },
     &.{ "-m", "rule", "--add", "label=mail on display 1", "app=^(Microsoft Outlook|Mail)$", "display=^1" },
 };
@@ -123,7 +129,7 @@ fn sweepRetiredSignals(context: *Context) !void {
     }
 }
 
-/// Re-provision the yabai rules: drop whatever is configured, then add the six
+/// Re-provision the yabai rules: drop whatever is configured, then add the seven
 /// managed ones. An empty `--list` is not an error, failed removals do not stop
 /// the adds, and the result is the last add's.
 pub fn refreshRules(context: *Context, args: []const []const u8) anyerror![]const u8 {
