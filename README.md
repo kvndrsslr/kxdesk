@@ -442,32 +442,27 @@ A daemon started that way is a probe: it serves its control channel and leaves
 the live bar, the key bindings and the grabber to the installed daemon. Running
 one on the installed names still needs `brew services stop kxdesk` first.
 
-Four provider tokens are read from the state database rather than the
-environment, since the daemon runs under launchd:
-
-```sh
-kxdesk state set neuralwatt.token 'sk-…'
-kxdesk state set openrouter.token 'sk-or-v1-…'
-kxdesk state set opencode-go.token '…'
-kxdesk state set omp-pass.token 'sk-omp-…'
-```
+Provider usage comes from `omp usage --json`: kxdesk reads the accounts omp is
+logged into rather than holding tokens of its own, so a provider is drawn only
+while omp reports usage for it. The NeuralWatt extension
+(`~/.omp/agent/extensions/omp-neuralwatt-provider.ts`) adds the rolling 24-hour,
+7-day and 30-day spend windows to its report, and the OpenRouter extension
+(`~/.omp/agent/extensions/omp-openrouter-usage.ts`) supplies its credit balance;
+the OpenCode Go and omp pass reports come from omp's built-in usage fetchers.
 
 Each gets an item on the bar: `:neuralwatt:` and `:openrouter:` with what is left
 of the balance, `:opencode-go:` with the share of the tightest of the Go plan's
 three windows — five rolling hours, the week, the month — since that is the one
 that would stop the next request, and `:stencil:` with the tightest of the omp
-pass's two windows — five rolling hours and the week. The `omp-pass.token` is a
-personal `sk-omp-…` key from Stencil Cloud's API Keys page (`cloud.stencil.so`),
-the billing account that serves the pass; the omp CLI's OAuth login is not
-needed.
+pass's two windows — five rolling hours and the week.
 
 Both subscription marks are ringed. The Go ring carries the month's share and
 the omp pass ring the week's, green while half the window is left, yellow to four
 fifths and orange past that; the moment any window is at its limit the ring and
 the mark go red and the number goes away. Hovering shows the windows the provider
-reports, down to when each resets; clicking opens its usage page. The OpenCode Go
-item is shown only while its plan is active: a 401 or 403 from its usage endpoint
-takes it off the bar rather than dimming it as a failed refresh does. OpenRouter
+reports, down to when each resets; clicking opens its usage page. A credential
+omp rejects (such as an OpenCode Go account without an active plan) takes its
+item off the bar rather than dimming it as a failed refresh does. OpenRouter
 reports no windows to a normal key, so its hover is empty and it is subscribed to
 clicks alone.
 

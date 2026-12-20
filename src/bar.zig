@@ -714,7 +714,7 @@ fn neuralwattItem(c: *sb.Client, config_input: Config) !void {
     try config.declare(c, .{
         .name = items_usage.neuralwatt_item,
         .props = config.node(.{
-            // Drawn by the refresh, and only if a token for it is in the store.
+            // Drawn by the refresh, and only if omp reports usage for it.
             .drawing = false,
             .associated_display = 1,
             .padding_left = style.item_padding,

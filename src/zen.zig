@@ -39,7 +39,7 @@ pub const state_key = "zen";
 
 /// Apply zen mode and remember it, so a restarted bar comes back as it was left.
 pub fn set(bar: *sb.Client, arena: std.mem.Allocator, mode: Mode, store: *state.Store, io: std.Io) !void {
-    const collapsed = try apply(bar, arena, mode, store, io);
+    const collapsed = try apply(bar, arena, mode);
     store.setInt(io, state_key, @intFromBool(collapsed)) catch {};
 }
 
@@ -47,11 +47,11 @@ pub fn set(bar: *sb.Client, arena: std.mem.Allocator, mode: Mode, store: *state.
 pub fn restore(bar: *sb.Client, arena: std.mem.Allocator, store: *state.Store, io: std.Io) !void {
     const collapsed = (store.getInt(io, state_key) catch null) orelse return;
     if (collapsed == 0) return;
-    _ = try apply(bar, arena, .on, store, io);
+    _ = try apply(bar, arena, .on);
 }
 
 /// Returns the state the bar is in afterwards, for the caller to remember.
-pub fn apply(bar: *sb.Client, arena: std.mem.Allocator, mode: Mode, store: *state.Store, io: std.Io) !bool {
+pub fn apply(bar: *sb.Client, arena: std.mem.Allocator, mode: Mode) !bool {
     const collapsed = switch (mode) {
         .on => true,
         .off => false,
@@ -64,8 +64,9 @@ pub fn apply(bar: *sb.Client, arena: std.mem.Allocator, mode: Mode, store: *stat
     // Every bar item less what `kept` names: this loop hides unknown items and names them back.
     for (try items(bar, arena)) |item| {
         if (isKept(item)) continue;
-        // A provider with no token is off the bar in every mode, so do not restore it.
-        if (!items_usage.configured(io, store, item)) continue;
+        // A provider omp reports no usage for is off the bar in every mode, so do
+        // not restore it.
+        if (!items_usage.configured(item)) continue;
 
         var props: Props = .{};
         try props.write(.{ .drawing = drawing });

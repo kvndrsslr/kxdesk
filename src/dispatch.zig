@@ -377,7 +377,7 @@ pub const Dispatcher = struct {
     /// the receive loop may wait next. Called from that loop's timer.
     pub fn pollUsage(self: *Dispatcher) u32 {
         if (items_usage.due(self.io)) {
-            self.usage.request(self.io, items_usage.refresh, .{ self.io, self.gpa, self.store });
+            self.usage.request(self.io, items_usage.refresh, .{ self.io, self.gpa });
             return 1000;
         }
         return items_usage.waitMs(self.io);

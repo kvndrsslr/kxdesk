@@ -532,54 +532,39 @@ test "the battery ring and its glyph publish one colour, and the bolt wears gree
     for (bolt, charging.slice()) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
-test "an unreadable reset instant costs a Go row its countdown, not its number" {
+test "a Go row counts down from its reset instant and drops a missing one" {
     var buffer: [64]u8 = undefined;
     const rolling = items_usage.opencode_rows[0];
 
-    // The endpoint's own shape: UTC, and the countdown is what is left between the
-    // row's instant and now. `20716` is 2026-09-20, checked against the epoch.
+    // The report carries a Unix second, and the countdown is what is left between
+    // it and now. `20716` is 2026-09-20, checked against the epoch.
     const noon = 20716 * std.time.s_per_day + 12 * std.time.s_per_hour;
     try std.testing.expectEqualStrings(
         "5h 14% · resets in 2h 30m",
-        try items_usage.opencodeRow(&buffer, rolling, 14, "2026-09-20T12:00:00Z", noon - 2 * std.time.s_per_hour - 30 * std.time.s_per_min),
-    );
-
-    // Fractional seconds are dropped rather than refused, and an offset is
-    // subtracted, so `+02:00` means an instant two hours earlier than the clock
-    // says - the one mistake a countdown must not make. Half an hour before it is
-    // half an hour left; read as UTC it would have been two and a half.
-    try std.testing.expectEqualStrings(
-        "5h 14% · resets in 30m",
-        try items_usage.opencodeRow(&buffer, rolling, 14, "2026-09-20T14:00:00.500+02:00", noon - 30 * std.time.s_per_min),
+        try items_usage.opencodeRow(&buffer, rolling, 14, noon + 2 * std.time.s_per_hour + 30 * std.time.s_per_min, noon),
     );
 
     // Longer than a day reads in days and hours, and a window whose instant has
     // already passed reads as none left rather than as one in the past.
     try std.testing.expectEqualStrings(
         "month 3% · resets in 1d 1h",
-        try items_usage.opencodeRow(&buffer, items_usage.opencode_rows[2], 3, "2026-09-21T13:00:00Z", noon),
+        try items_usage.opencodeRow(&buffer, items_usage.opencode_rows[2], 3, noon + std.time.s_per_day + std.time.s_per_hour, noon),
     );
     try std.testing.expectEqualStrings(
         "5h 0% · resets in 0m",
-        try items_usage.opencodeRow(&buffer, rolling, 0, "2026-09-20T11:00:00Z", noon),
+        try items_usage.opencodeRow(&buffer, rolling, 0, noon - std.time.s_per_hour, noon),
     );
 
-    // A stamp this cannot read is not counted from: an instant without a zone, a
-    // month that does not exist, and a word that is not a stamp at all all cost
-    // the row its countdown and leave the share alone.
-    for ([_][]const u8{
-        "2026-09-20T12:00:00",
-        "2026-13-20T12:00:00Z",
-        "2026-09-20 12:00:00Z",
-        "2026-09-20T12:00:00+0200",
-        "soon",
-        "",
-    }) |stamp| {
-        try std.testing.expectEqualStrings(
-            "5h 14%",
-            try items_usage.opencodeRow(&buffer, rolling, 14, stamp, noon),
-        );
-    }
+    // No instant, or one the report zeroed, costs the row its countdown and
+    // leaves the share alone.
+    try std.testing.expectEqualStrings(
+        "5h 14%",
+        try items_usage.opencodeRow(&buffer, rolling, 14, null, noon),
+    );
+    try std.testing.expectEqualStrings(
+        "5h 14%",
+        try items_usage.opencodeRow(&buffer, rolling, 14, 0, noon),
+    );
 }
 
 test "the Go item's face is the tightest window, the month's ring, and spent" {
@@ -673,14 +658,6 @@ test "an omp pass row floors its fraction to a tenth and counts down from Unix s
     );
 }
 
-test "only a Go subscription refusal takes its item off the bar" {
-    try std.testing.expect(items_usage.noSubscription(401));
-    try std.testing.expect(items_usage.noSubscription(403));
-    for ([_]u16{ 200, 204, 400, 429, 500, 503 }) |status| {
-        try std.testing.expect(!items_usage.noSubscription(status));
-    }
-}
-
 test "the Go ring's colour: the month's brackets, and red once anything is spent" {
     const cases = [_]struct { monthly: f64, color: theme.Color }{
         .{ .monthly = 0, .color = theme.green },
@@ -764,41 +741,16 @@ test "a pomodoro reading draws its label only while the timer has one" {
     for (idle_expected, idle.slice()) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
-test "a provider item is drawn only while its token is in the store" {
-    const io = std.testing.io;
-    const path = "/tmp/kxdesk-tests-usage.db";
-    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
-    defer {
-        std.Io.Dir.deleteFileAbsolute(io, path) catch {};
-        std.Io.Dir.deleteFileAbsolute(io, path ++ "-wal") catch {};
-        std.Io.Dir.deleteFileAbsolute(io, path ++ "-shm") catch {};
-    }
-
-    var db = store.Store.open(io, path);
-    defer db.close();
-
-    // No token: every provider is off the bar, and every other item - which this
-    // is not about - is not.
-    try std.testing.expect(!items_usage.configured(io, &db, "neuralwatt"));
-    try std.testing.expect(!items_usage.configured(io, &db, "openrouter"));
-    try std.testing.expect(!items_usage.configured(io, &db, "opencode-go"));
-    try std.testing.expect(!items_usage.configured(io, &db, "omp-pass"));
-    try std.testing.expect(items_usage.configured(io, &db, "brew"));
-    try std.testing.expect(items_usage.configured(io, &db, "opencode-go.rolling"));
-
-    // A token, and only that provider's item is drawn. Whitespace is not a token:
-    // an empty `state set` is a key that was cleared, not one that was given.
-    try db.setText(io, "opencode-go.token", "sk-test");
-    try std.testing.expect(items_usage.configured(io, &db, "opencode-go"));
-    try std.testing.expect(!items_usage.configured(io, &db, "neuralwatt"));
-
-    try db.setText(io, "neuralwatt.token", "  \t ");
-    try std.testing.expect(!items_usage.configured(io, &db, "neuralwatt"));
-
-    try db.setText(io, "omp-pass.token", "sk-omp-test");
-    try std.testing.expect(items_usage.configured(io, &db, "omp-pass"));
-    try std.testing.expect(items_usage.configured(io, &db, "omp-pass.weekly7d"));
-    try std.testing.expect(!items_usage.configured(io, &db, "openrouter"));
+test "provider items are kept only once omp reports usage for them" {
+    // Before the first omp usage run nothing is known: provider items stay off
+    // the bar and zen leaves them off, while every other item - including a
+    // provider's popup rows - is kept.
+    try std.testing.expect(!items_usage.configured("neuralwatt"));
+    try std.testing.expect(!items_usage.configured("openrouter"));
+    try std.testing.expect(!items_usage.configured("opencode-go"));
+    try std.testing.expect(!items_usage.configured("omp-pass"));
+    try std.testing.expect(items_usage.configured("brew"));
+    try std.testing.expect(items_usage.configured("opencode-go.rolling"));
 }
 
 test "zen keeps the collapsed bar's furniture and hides the rest" {
