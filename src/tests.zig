@@ -25,6 +25,7 @@ const skhd = @import("skhd");
 const Props = @import("props.zig").Props;
 const sb = @import("sb.zig");
 const server_mode = @import("server_mode.zig");
+const shadow = @import("shadow.zig");
 const spectrum = @import("spectrum.zig");
 const store = @import("store.zig");
 const style = @import("style.zig");
@@ -1551,4 +1552,16 @@ test "the grabber's hello reply says what it is and whether it may seize" {
         \\not json
     )));
     try std.testing.expectError(error.MalformedReply, grabber.parseReport(arena, &[_]u8{ 0, 0, 0 }));
+}
+
+test "shadow status parses the stub's mode and counts" {
+    const parsed = shadow.parseStatus("OK mode=off tagged=12 windows=34\n").?;
+    try std.testing.expectEqual(shadow.Mode.off, parsed.mode);
+    try std.testing.expectEqual(@as(u32, 12), parsed.tagged);
+    try std.testing.expectEqual(@as(u32, 34), parsed.windows);
+
+    const restored = shadow.parseStatus("OK mode=on tagged=0 windows=7").?;
+    try std.testing.expectEqual(shadow.Mode.on, restored.mode);
+    try std.testing.expect(shadow.parseStatus("ERR unknown\n") == null);
+    try std.testing.expect(shadow.parseStatus("OK mode=half tagged=1 windows=2") == null);
 }

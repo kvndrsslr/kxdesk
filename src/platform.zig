@@ -26,6 +26,7 @@ pub extern "c" fn kx_post(port: u32, argv: [*]const u8, len: usize) i32;
 pub extern "c" fn kx_port_copy(port: u32) u32;
 pub extern "c" fn kx_server_publish(port: u32, name: [*:0]const u8) bool;
 pub extern "c" fn kx_uid() u32;
+pub extern "c" fn kx_console_uid() u32;
 
 /// This process's executable path, for spawning the same binary as a helper.
 pub extern "c" fn kx_self_path(out: [*]u8, cap: usize) bool;

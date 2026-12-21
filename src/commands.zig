@@ -507,6 +507,20 @@ pub const all = [_]Command{
             .{ .name = "status", .summary = "say whether both halves are in place", .default = true },
         },
     },
+    // The root helper that injects a stub into Dock for `window_shadow off`
+    // without yabai's scripting addition. Local like `grabber`: `sudo`, the
+    // LaunchDaemon and the stub socket are all client-side.
+    .{
+        .name = "shadow",
+        .summary = "remove window shadows with a Dock-resident stub (debugging SIP only)",
+        .subcommands = &.{
+            .{ .name = "install", .summary = "install and start the root shadow helper (root)" },
+            .{ .name = "uninstall", .summary = "stop the shadow helper and restore shadows (root)" },
+            .{ .name = "status", .summary = "say whether the helper is running and which mode it enforces", .default = true },
+            .{ .name = "off", .summary = "remove shadows from standard windows" },
+            .{ .name = "on", .summary = "restore normal window shadows" },
+        },
+    },
     // The one command with no `run`: it drives `op`, whose 1Password unlock is
     // granted to the session that asked, not to launchd's daemon.
     .{

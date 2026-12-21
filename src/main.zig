@@ -34,6 +34,7 @@ const log = @import("log.zig");
 const platform = @import("platform.zig");
 const pomodoro = @import("pomodoro.zig");
 const server_mode = @import("server_mode.zig");
+const shadow = @import("shadow.zig");
 const state = @import("store.zig");
 const sb = @import("sb.zig");
 const yabai = @import("yabai.zig");
@@ -324,6 +325,7 @@ pub fn main(init: std.process.Init) !void {
         std.mem.eql(u8, mode, "version") or
         std.mem.eql(u8, mode, "server-mode") or
         std.mem.eql(u8, mode, "grabber") or
+        std.mem.eql(u8, mode, "shadow") or
         std.mem.eql(u8, mode, "brew"))
     {
         return runLocally(init, mode, arguments[2..]);
@@ -443,6 +445,12 @@ fn runLocally(init: std.process.Init, mode: []const u8, args: []const []const u8
 
     if (std.mem.eql(u8, mode, "grabber")) {
         const payload = grabber.grabber(arena, init.io, args) catch |err| return fail(init.io, err);
+        if (payload.len > 0) emit(init.io, .stdout, payload);
+        return;
+    }
+
+    if (std.mem.eql(u8, mode, "shadow")) {
+        const payload = shadow.shadow(arena, init.io, args) catch |err| return fail(init.io, err);
         if (payload.len > 0) emit(init.io, .stdout, payload);
         return;
     }
@@ -889,6 +897,8 @@ fn fail(io: std.Io, err: anyerror) noreturn {
         // The mode is the session's: 1Password answers the logged-in user, and
         // `op` refuses a config directory owned by another one.
         error.ServerModeNeedsUser => "kxdesk: server mode runs as you - run it without sudo",
+        error.ShadowHelperMissing => "kxdesk: kxdesk-shadow-helper is not installed beside this binary (run `zig build` or reinstall kxdesk)",
+        error.ShadowUnavailable => "kxdesk: shadow helper did not answer - see " ++ shadow.log_path,
         else => @errorName(err),
     });
     std.process.exit(1);

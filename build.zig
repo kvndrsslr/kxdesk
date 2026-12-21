@@ -65,6 +65,37 @@ pub fn build(b: *std.Build) void {
         \\
     ), null);
 
+    // The root helper behind `kxdesk shadow`: it embeds the arm64e Dock stub and
+    // injects it through debugserver. Built as a separate binary so the daemon and
+    // its test root do not carry the injection code.
+    const stub_blob = shadowStub(b);
+    const shadow_helper_exe = b.addExecutable(.{
+        .name = "kxdesk-shadow-helper",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/shadow_helper.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    shadow_helper_exe.root_module.addIncludePath(b.path("src"));
+    shadow_helper_exe.root_module.addCSourceFile(.{
+        .file = b.path("src/shadow_helper.c"),
+        .flags = &.{ "-Wall", "-Wextra", "-Wno-unused-parameter" },
+    });
+    shadow_helper_exe.root_module.addCSourceFile(.{
+        .file = b.path("src/shadow_rsp.c"),
+        .flags = &.{ "-Wall", "-Wextra", "-Wno-unused-parameter" },
+    });
+    shadow_helper_exe.root_module.addCSourceFile(.{
+        .file = stub_blob,
+        .flags = &.{},
+    });
+    shadow_helper_exe.root_module.linkFramework("CoreFoundation", .{});
+    shadow_helper_exe.root_module.linkFramework("Security", .{});
+    shadow_helper_exe.root_module.linkFramework("SystemConfiguration", .{});
+    b.installArtifact(shadow_helper_exe);
+
     // `kxdesk version` reports the version the binary was built from, so it is
     // read out of the manifest here and injected as a build option: build.zig.zon
     // stays the one place it is written down.
@@ -244,6 +275,29 @@ fn grabber(
     module.linkFramework("CoreGraphics", .{});
     module.linkFramework("SystemConfiguration", .{});
     return module;
+}
+
+/// The arm64e blob mapped into Dock by `kxdesk-shadow-helper`, emitted as a C
+/// byte array the helper's C source can embed. The stub must be built as arm64e
+/// (Zig's target enum has no arm64e slice), so the system C toolchain does it and
+/// the helper fails clearly when Xcode/Command Line Tools are missing.
+fn shadowStub(b: *std.Build) std.Build.LazyPath {
+    const compile = b.addSystemCommand(&.{
+        "/usr/bin/xcrun",            "clang",
+        "-arch",                     "arm64e",
+        "-mmacosx-version-min=13.0", "-O2",
+        "-fno-stack-protector",      "-fno-stack-check",
+        "-fno-builtin",              "-nostdlib",
+        "-Wl,-e,_shadow_entry",
+    });
+    compile.addFileArg(b.path("src/shadow_stub.c"));
+    compile.addArg("-o");
+    const stub = compile.addOutputFileArg("shadow_stub");
+    compile.addArg("-lSystem");
+
+    const xxd = b.addSystemCommand(&.{ "/usr/bin/xxd", "-i", "-n", "kx_shadow_stub" });
+    xxd.addFileArg(stub);
+    return xxd.addOutputFileArg("shadow_stub_blob.c");
 }
 
 /// The pinned engine materialized once for both binaries: its `src/` mirrored

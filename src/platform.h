@@ -82,6 +82,10 @@ bool kx_server_publish(uint32_t port, const char* name);
 /// Real user id of this process, for `launchctl` domain targets.
 uint32_t kx_uid(void);
 
+/// The uid of the console GUI session's user, or 0 when only loginwindow is
+/// there. Used by root-side shadow commands that run outside a sudo invocation.
+uint32_t kx_console_uid(void);
+
 /// Copy this process's executable path into `out`, for the detached helper a
 /// command starts from the same binary. Returns false when the path does not fit.
 bool kx_self_path(char* out, size_t cap);

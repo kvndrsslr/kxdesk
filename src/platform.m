@@ -126,6 +126,24 @@ uint32_t kx_uid(void) {
   return (uint32_t)getuid();
 }
 
+uint32_t kx_console_uid(void) {
+  SCDynamicStoreRef store = SCDynamicStoreCreate(kCFAllocatorDefault, CFSTR("kxdesk"), NULL, NULL);
+  if (!store) return 0;
+  uid_t uid = 0;
+  CFStringRef user = SCDynamicStoreCopyConsoleUser(store, &uid, NULL);
+  uint32_t result = (uint32_t)uid;
+  if (user) {
+    char name[128];
+    if (CFStringGetCString(user, name, sizeof(name), kCFStringEncodingUTF8) &&
+        strcmp(name, "loginwindow") == 0) {
+      result = 0;
+    }
+    CFRelease(user);
+  }
+  CFRelease(store);
+  return result;
+}
+
 bool kx_self_path(char* out, size_t cap) {
   if (!out || cap == 0) return false;
   uint32_t size = (uint32_t)cap;

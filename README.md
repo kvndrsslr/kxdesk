@@ -171,6 +171,32 @@ too long, and a disabled tap is a keyboard that looks broken. Neither a failed
 binding nor an engine that cannot start takes the daemon down: both are lines in
 the log, the first of a repeating one reported once, and the bar carries on.
 
+## Window shadows without yabai's scripting addition
+
+`kxdesk shadow` removes standard-window shadows without loading yabai's
+scripting-addition into Dock, so it does not need filesystem, NVRAM or AMFI
+protections disabled. It needs only **Debugging Restrictions** off — in Recovery,
+`csrutil enable --without debug` followed by a reboot — and Xcode or the Command
+Line Tools for Apple's `debugserver`.
+
+```sh
+sudo kxdesk shadow install     # root helper, starts at boot and survives Dock restarts
+kxdesk shadow status           # mode, tagged/window counts, and log path
+kxdesk shadow off              # remove shadows from standard windows (default)
+kxdesk shadow on               # restore normal shadows
+sudo kxdesk shadow uninstall   # restore shadows and remove the helper
+```
+
+A small arm64e stub is mapped into Dock over debugserver and a Mach task port; it
+runs as the logged-in user, sweeps layer-0 windows, and sets
+`kCGSDisableShadowTagBit` on their WindowServer tags. No Dock file or yabai
+setting is changed. The mode lives in
+`~/Library/Application Support/kxdesk/shadow-mode` and defaults to `off` when the
+file is absent. Debugging Restrictions have to stay off while the helper is in
+use; restoring full SIP with `csrutil enable` stops injections (the helper logs
+the failure and retries). After an upgrade replaces `kxdesk-shadow-helper`, rerun
+`sudo kxdesk shadow install` to restart the root helper on the new binary.
+
 ## The event pipe: windows, spaces and displays, natively
 
 Everything that changes what the bar draws from yabai — a window focused, moved,
