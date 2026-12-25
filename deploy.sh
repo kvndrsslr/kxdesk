@@ -1,23 +1,15 @@
 #!/usr/bin/env sh
 #
 # Ship what is committed to this machine: push it, move the brew HEAD build onto
-# it, and restart the daemon that is serving the bar from the old one.
+# it, and restart the daemon running the old one.
 #
 # The order is forced. The formula builds from `main` on GitHub, not from this
 # checkout, so the push has to land before `--fetch-HEAD` can see the commit; and
 # the running daemon only becomes the new binary when the service restarts, which
 # is why the push alone changes nothing here.
 #
-# Two things are deliberately not done here, because they are not wanted every
-# time:
-#
-#   * `brew services restart kxsketchybar` - a bar process keeps its items, their
-#     subscriptions and every event it has registered for as long as it lives, so
-#     a configuration that retires one of either needs that restart to take
-#     effect. Nothing is removed until then.
-#   * `kxdesk wm apply-settings` - once after an upgrade that retires yabai
-#     provisioning: the sweep of the retired signals runs there, and so does the
-#     `apply-settings` in `~/.yabairc` on the next yabai start.
+# The push has to happen before the formula can build it, and the running daemon
+# only becomes the new binary when the service restarts.
 #
 set -eu
 

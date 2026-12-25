@@ -17,7 +17,7 @@
 //! callback takes too long, so a hook only copies its line into a fixed queue.
 //! The queue's one worker runs the lines in the order they arrived - the
 //! serialization a key press needs, because two commands touching the same window
-//! must not race - and applies them with a bar channel and an arena of its own.
+//! must not race - and applies them with an arena of its own.
 
 const std = @import("std");
 
@@ -25,13 +25,10 @@ const cli = @import("cli.zig");
 const commands = @import("commands.zig");
 const Context = @import("context.zig").Context;
 const log = @import("log.zig");
-const mode_indicator = @import("mode_indicator.zig");
 const platform = @import("platform.zig");
-const pomodoro = @import("pomodoro.zig");
-const sb = @import("sb.zig");
 const Skhd = @import("skhd");
+const omniwm = @import("omniwm.zig");
 const state = @import("store.zig");
-const yabai = @import("yabai.zig");
 
 /// How many lines may wait for the worker, and the longest one it takes. Both are
 /// bounds rather than knobs: the tap's callback must not allocate, and an action
@@ -42,16 +39,11 @@ const max_line = 4096;
 /// Where the bindings live, under `$HOME`.
 const config_suffix = "/.config/kxdesk/skhdrc";
 
-/// What the engine needs from the daemon: what a command gets, minus the parts it
-/// must not touch - the receive loop's bar client, and the pomodoro timer, which
-/// the receive loop ticks.
+/// What the engine needs from the daemon.
 pub const Deps = struct {
     io: std.Io,
     store: *state.Store,
-    yabai_client: *yabai.Client,
-    pomodoro: *pomodoro.Timer,
-    bar_present: *std.atomic.Value(bool),
-    event_service: []const u8,
+    omniwm_client: *omniwm.Client,
     started: std.Io.Timestamp,
 };
 
@@ -60,11 +52,7 @@ pub const Deps = struct {
 /// receive loop starts and it lives as long as the process does.
 var host: ?*Host = null;
 
-/// What a queued line is for: an action to run, or a mode to show.
-const Kind = enum { dispatch, mode };
-
 const Entry = struct {
-    kind: Kind,
     len: usize,
     text: [max_line]u8,
 };
@@ -96,7 +84,7 @@ const Host = struct {
 
     /// Hand a line to the worker. Called from the engine's hooks, which run on the
     /// main run loop: it copies and returns, and never waits for the queue.
-    fn push(self: *Host, kind: Kind, text: []const u8) void {
+    fn push(self: *Host, text: []const u8) void {
         // A line longer than this is a config mistake, not something to truncate:
         // half an argv line would run something the config never spelled.
         std.debug.assert(text.len <= max_line);
@@ -114,19 +102,17 @@ const Host = struct {
         }
 
         const entry = &self.entries[(self.head + self.count) % queue_depth];
-        entry.kind = kind;
         entry.len = text.len;
         @memcpy(entry.text[0..text.len], text);
         self.count += 1;
         self.queue_ready.signal(self.io);
     }
 
-    /// Run one line, in an arena and a bar channel of its own.
+    /// Run one line, in an arena of its own.
     ///
-    /// The channel has to be this thread's: the receive loop shares its own and
-    /// must not see a batch it did not build. The arena is per line for the same
-    /// reason a command's is per request - whatever a command allocates is handed
-    /// back when the line is done, rather than growing a buffer that never ends.
+    /// The arena is per line for the same reason a command's is per request -
+    /// whatever a command allocates is handed back when the line is done, rather
+    /// than growing a buffer that never ends.
     fn apply(self: *Host, entry: *const Entry) void {
         defer _ = self.handled.fetchAdd(1, .monotonic);
 
@@ -134,35 +120,21 @@ const Host = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var bar = sb.Client.init(arena, sb.sketchybar_service);
-        defer bar.deinit();
-
         var context = Context{
             .arena = arena,
             .io = self.io,
-            .bar = &bar,
-            .yabai = self.deps.yabai_client,
-            .pomodoro = self.deps.pomodoro,
+            .omniwm = self.deps.omniwm_client,
             .store = self.deps.store,
-            .bar_present = self.deps.bar_present,
-            .event_service = self.deps.event_service,
             .started = self.deps.started,
         };
 
         const text = entry.text[0..entry.len];
-        switch (entry.kind) {
-            .mode => {
-                _ = mode_indicator.setMode(&context, &.{text}) catch |err| {
-                    log.warn("hotkey mode indicator '{s}' failed: {s}", .{ text, @errorName(err) });
-                };
-            },
-            .dispatch => dispatch(&context, text, null) catch |err| {
-                // A refusal has already been logged with its reason; only the
-                // failures that have not been said get a line here.
-                if (err != error.Refused)
-                    log.warn("hotkey action '{s}' failed: {s}", .{ text, @errorName(err) });
-            },
-        }
+        dispatch(&context, text, null) catch |err| {
+            // A refusal has already been logged with its reason; only the
+            // failures that have not been said get a line here.
+            if (err != error.Refused)
+                log.warn("hotkey action '{s}' failed: {s}", .{ text, @errorName(err) });
+        };
     }
 
     /// Drain the queue forever: the daemon's bindings live as long as the process
@@ -185,7 +157,7 @@ const Host = struct {
 ///
 /// Its own failure is the caller's to report: a machine with no `skhdrc` yet, or a
 /// config the engine will not parse, costs the key bindings and nothing else, so
-/// `main.zig` says so once and serves the bar without them.
+/// `main.zig` says so once and continues without them.
 pub fn init(gpa: std.mem.Allocator, deps: Deps) !void {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const config = configPath(&path_buffer) orelse return error.ConfigPathUnknown;
@@ -206,7 +178,7 @@ pub fn init(gpa: std.mem.Allocator, deps: Deps) !void {
     };
 
     Skhd.Dispatch.run = dispatchHook;
-    Skhd.ModeNotify.run = modeHook;
+    Skhd.ModeNotify.run = noMode;
 
     const worker = std.Thread.spawn(.{}, Host.serveQueue, .{self}) catch |err| {
         Skhd.Dispatch.run = Skhd.Dispatch.defaultRun;
@@ -267,18 +239,9 @@ pub fn serve() !void {
 fn dispatchHook(shell: [:0]const u8, verbose: bool, cmd: [:0]const u8) anyerror!void {
     const self = host orelse return error.NotInitialised;
     switch (route(cmd)) {
-        .kxdesk => |argv| self.push(.dispatch, argv),
+        .kxdesk => |argv| self.push(argv),
         .shell => try Skhd.Dispatch.defaultRun(shell, verbose, cmd),
     }
-}
-
-/// Every write of the engine's current mode comes through here. `null` from the
-/// map is not an error: a mode with no colour of its own - `bypass`, or a name the
-/// config made up - leaves the highlight as it was.
-fn modeHook(name: []const u8) void {
-    const self = host orelse return;
-    const indicator = indicatorFor(name) orelse return;
-    self.push(.mode, indicator);
 }
 
 fn noMode(_: []const u8) void {}
@@ -297,21 +260,6 @@ pub const Route = union(enum) {
 pub fn route(line: []const u8) Route {
     if (std.mem.startsWith(u8, line, "! ")) return .{ .kxdesk = line[2..] };
     return .shell;
-}
-
-/// The mode indicator argument a mode's name stands for, or null for a mode with
-/// no colour of its own.
-///
-/// The names are the ones `skhdrc` declares and the indices are the ones the mode
-/// indicator takes. `-` is "no mode", which is the default mode: the bar's space
-/// icons stop highlighting - and a config reload lands here, since the engine
-/// resets to the default mode and says so.
-pub fn indicatorFor(mode: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, mode, "op")) return "1";
-    if (std.mem.eql(u8, mode, "wmode")) return "2";
-    if (std.mem.eql(u8, mode, "smode")) return "3";
-    if (std.mem.eql(u8, mode, "default")) return "-";
-    return null;
 }
 
 /// Run an argv line exactly as the CLI would: the words are the command's argv
@@ -405,17 +353,6 @@ pub fn reload() !void {
     // Delivered to whichever thread the kernel picks, and the engine's handler
     // only sets a flag, so this is safe from a command's worker.
     try std.posix.raise(std.posix.SIG.USR1);
-}
-
-/// Press a chord as if the keyboard had: the fallback for a space yabai will not
-/// focus, which is Mission Control's own arrow key.
-///
-/// The keyspec is the engine's (`ctrl - 0x7B`), parsed by the engine's parser,
-/// because the alternative - posting the events here too - would be a second
-/// implementation of the same thing.
-pub fn synthTap(keyspec: []const u8) !void {
-    const self = host orelse return error.NotInitialised;
-    try Skhd.synthesize.synthesizeKey(self.gpa, self.io, keyspec);
 }
 
 /// Act on an argv line as if a binding had, for `kxdesk hotkey inject`.

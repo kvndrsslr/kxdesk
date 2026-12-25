@@ -6,8 +6,8 @@ const engine_pin = "f359304";
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    // kxdesk sits on the bar's event path, so an optimized build is the default;
-    // `-Doptimize=Debug` still works for debugging.
+    // kxdesk runs the hotkey engine's event path, so an optimized build is the
+    // default; `-Doptimize=Debug` still works for debugging.
     const optimize = b.option(
         std.lang.Optimize,
         "optimize",
@@ -147,8 +147,7 @@ pub fn build(b: *std.Build) void {
 }
 
 /// Everything a kxdesk module is built against: the platform seam in
-/// `platform.m`, the frameworks it and the bar client use, SQLite, and the
-/// embedded hotkey engine.
+/// `platform.m`, the frameworks it uses, SQLite, and the embedded hotkey engine.
 fn wire(
     b: *std.Build,
     mod: *std.Build.Module,
@@ -168,9 +167,6 @@ fn wire(
     mod.addImport("sqlite", sqlite.createModule());
     mod.linkSystemLibrary("sqlite3", .{});
 
-    // The upstream SketchyBar header is compiled into the helper: it defines the
-    // mach wire format as `static inline` functions, so `platform.m` including it
-    // statically links it here.
     mod.addIncludePath(b.path("vendor"));
     mod.addIncludePath(b.path("src"));
     mod.addCSourceFile(.{

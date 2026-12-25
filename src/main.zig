@@ -1,43 +1,30 @@
 //! kxdesk - personal desktop daemon.
 //!
-//! One process serves two things over one mach port: SketchyBar's item events and
-//! the command channel `kxdesk <command> [arguments...]`. Both bootstrap names
-//! share that port. The daemon owns the bar's state, applying the configuration
-//! and restoring the store's state whenever a bar appears. Its window, space and
-//! display events arrive natively - accessibility observers per application, the
-//! workspace's notifications and the window server's - and are coalesced into the same
-//! refresh the bar's own `display_change` drives. `help`, `completions`, `version`,
-//! `server-mode`, `grabber`, and the event `brew refresh` posts are answered by the
-//! binary itself; the rest is described once in `commands.zig`.
+//! One process serves the command channel `kxdesk <command> [arguments...]` over
+//! one mach port. It owns the key bindings through the embedded skhd engine, the
+//! shared state database, and the native window observer that places Telegram
+//! windows on the main display. `help`, `completions`, `version`, `server-mode`,
+//! `grabber`, and `shadow` are answered by the binary itself; the rest is
+//! described once in `commands.zig`.
 
 const std = @import("std");
 
-const app_icons = @import("app_icons.zig");
 const background = @import("background.zig");
 const bootstrap = @import("bootstrap.zig");
 const build_options = @import("build_options");
-const bar_config = @import("bar.zig");
 const cli = @import("cli.zig");
 const commands = @import("commands.zig");
 const context = @import("context.zig");
 const control = @import("control.zig");
-const dispatch = @import("dispatch.zig");
 const exec = @import("exec.zig");
 const grabber = @import("grabber.zig");
-const items_audio = @import("items_audio.zig");
-const items_brew = @import("items_brew.zig");
-const items_hex = @import("items_hex.zig");
-const items_system = @import("items_system.zig");
-const items_yabai = @import("items_yabai.zig");
 const hotkey = @import("hotkey.zig");
 const log = @import("log.zig");
+const omniwm = @import("omniwm.zig");
 const platform = @import("platform.zig");
-const pomodoro = @import("pomodoro.zig");
 const server_mode = @import("server_mode.zig");
 const shadow = @import("shadow.zig");
 const state = @import("store.zig");
-const sb = @import("sb.zig");
-const yabai = @import("yabai.zig");
 
 /// The serve loop is a C callback with no context pointer, so the daemon is
 /// reached through this single live reference.
@@ -47,37 +34,32 @@ var active_daemon: ?*Daemon = null;
 const Daemon = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    /// The receive loop's own channel to SketchyBar. Handlers run one at a time,
-    /// so sharing it is safe; commands build their own.
-    bar: *sb.Client,
-    yabai_client: *yabai.Client,
-    /// The pomodoro timer, shared with the receive loop and the commands.
-    pomodoro: *pomodoro.Timer,
+    omniwm_client: *omniwm.Client,
     /// Durable state, shared with the commands.
     store: *state.Store,
-    dispatcher: dispatch.Dispatcher,
     started: std.Io.Timestamp,
-
-    /// Whether SketchyBar is known to be up; neither state is fatal, since the
-    /// daemon starts before the bar and keeps serving after it is gone.
-    present: std.atomic.Value(bool) = .init(false),
+    /// At most one Telegram placement task in flight.
+    telegram: background.Slot = .{},
 
     /// One in-flight-task slot per registered command, so a command never runs
     /// twice at once and the receive loop never waits for a task to finish.
     slots: [commands.all.len]background.Slot = @splat(.{}),
 
-    fn commandContext(self: *Daemon, arena: std.mem.Allocator, bar: *sb.Client) context.Context {
+    fn commandContext(self: *Daemon, arena: std.mem.Allocator) context.Context {
         return .{
             .arena = arena,
             .io = self.io,
-            .bar = bar,
-            .yabai = self.yabai_client,
-            .pomodoro = self.pomodoro,
+            .omniwm = self.omniwm_client,
             .store = self.store,
-            .bar_present = &self.present,
-            .event_service = bootstrap.event,
             .started = self.started,
         };
+    }
+
+    /// Route a native observer event; only Telegram placement remains.
+    fn handleEvent(self: *Daemon, block: [*:0]const u8) !void {
+        const window_id = std.fmt.parseInt(u32, envValue(block, "window"), 10) catch return;
+        if (window_id == 0) return;
+        self.telegram.request(self.io, telegramToDisplay, .{ self.io, self.gpa, self.omniwm_client, window_id });
     }
 
     /// Run a request from a client and answer it. Owns `arena_state`, which holds
@@ -104,16 +86,12 @@ const Daemon = struct {
             return control.postReply(reply_port, .{ .err = problem });
         }
 
-        // Its own client, never the loop's; see `context.Context.bar`.
-        var bar = sb.Client.init(arena_state.allocator(), sb.sketchybar_service);
-        defer bar.deinit();
-
         // A command the client answers has no daemon side; a client old enough to
         // ask anyway is told so rather than dereferenced.
         const run = commands.all[index].run orelse
             return control.postReply(reply_port, .{ .err = "this command runs in the client" });
 
-        var command_context = self.commandContext(arena_state.allocator(), &bar);
+        var command_context = self.commandContext(arena_state.allocator());
         if (run(&command_context, args)) |payload| {
             control.postReply(reply_port, .{ .ok = payload });
         } else |err| {
@@ -169,113 +147,86 @@ fn reject(answer_port: u32, message: []const u8) void {
 fn onBlock(block: [*:0]const u8, reply_port: u32) callconv(.c) void {
     const daemon = active_daemon orelse return;
 
-    // SketchyBar's shutdown marker - the bare two bytes `k` - means the bar is
-    // gone. This process is not: the next `apply` will serve it again.
-    if (block[0] == 'k' and block[1] == 0) {
-        daemon.present.store(false, .monotonic);
-        return;
-    }
-
     if (control.isRequest(block)) return daemon.startCommand(block, reply_port);
-
-    // An event a client posted is not SketchyBar sending, so it says nothing
-    // about whether the bar is there - which is why it is routed before the
-    // presence check below rather than through it.
     if (control.isEvent(block)) {
-        if (daemon.dispatcher.bar.trace) sb.traceBlock(block);
-        daemon.dispatcher.handleClientEvent(control.eventPayload(block)) catch |err| {
+        daemon.handleEvent(control.eventPayload(block)) catch |err| {
             log.warn("event failed: {s}", .{@errorName(err)});
         };
         return;
     }
+}
 
-    // A block addressed to our `mach_helper` proves a bar is present - and can
-    // arrive after the shutdown marker of the bar it belongs to.
-    if (!daemon.present.load(.monotonic)) {
-        daemon.present.store(true, .monotonic);
-        // The right held for the bar that went away names a dead port.
-        daemon.dispatcher.bar.reconnect();
+/// A native window observer reported a created Telegram window: find its
+/// OmniWM handle, move it to the main display's visible workspace and focus it.
+fn telegramToDisplay(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    omniwm_client: *omniwm.Client,
+    window_id: u32,
+) background.Result {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1500), .awake) catch {};
+
+    const windows = try omniwm_client.queryWindows(arena);
+    var opaque_id: ?[]const u8 = null;
+    for (windows) |window| {
+        if (window.windowId == null or window.windowId.? != window_id) continue;
+        opaque_id = window.id;
+        break;
     }
+    const id = opaque_id orelse return;
+    const workspaces = try omniwm_client.queryWorkspaces(arena);
+    var target_raw: ?[]const u8 = null;
+    for (workspaces) |workspace| {
+        if (workspace.isVisible orelse false) {
+            const display = workspace.display orelse continue;
+            if (display.isMain) {
+                target_raw = workspace.rawName;
+                break;
+            }
+        }
+    }
+    const raw_name = target_raw orelse return;
+    try omniwm_client.windowMoveToWorkspace(arena, id, raw_name);
+    omniwm_client.windowFocus(arena, id) catch {};
+}
 
-    if (daemon.dispatcher.bar.trace) sb.traceBlock(block);
-
-    daemon.dispatcher.handle(block) catch |err| {
-        log.warn("event failed: {s}", .{@errorName(err)});
-    };
+/// Read one key from a NUL-separated `key\0value\0...` block.
+fn envValue(block: [*:0]const u8, key: []const u8) []const u8 {
+    const base: [*]const u8 = @ptrCast(block);
+    var caret: usize = 0;
+    while (base[caret] != 0) {
+        const field = std.mem.span(@as([*:0]const u8, @ptrCast(base + caret)));
+        caret += field.len + 1;
+        const value = std.mem.span(@as([*:0]const u8, @ptrCast(base + caret)));
+        if (std.mem.eql(u8, field, key)) return value;
+        if (value.len == 0) break;
+        caret += value.len + 1;
+    }
+    return "";
 }
 
 /// The native window observers' sink, as the pipe's C handler. It runs on the main
 /// run-loop thread, which also owns the hotkey engine's tap, so it posts and
-/// returns: the coalescing refresh happens where every other event goes, on the
-/// receive loop.
-///
-/// A title event names its window, which is the cheap path; a created event also
-/// names its application, which is the Telegram rule's input; anything else rebuilds
-/// every strip.
+/// returns: the placement task runs on the receive loop.
 fn onWmEvent(kind: [*:0]const u8, window_id: u32, app_name: [*:0]const u8) callconv(.c) void {
+    const name = std.mem.span(kind);
+    if (!std.mem.eql(u8, name, "created")) return;
+    if (!std.mem.eql(u8, std.mem.sliceTo(app_name, 0), "Telegram")) return;
     var id_buf: [10]u8 = undefined;
     const id = std.fmt.bufPrint(&id_buf, "{d}", .{window_id}) catch return;
-
-    const name = std.mem.span(kind);
-    if (std.mem.eql(u8, name, "title") and window_id != 0) {
-        _ = control.postEvent(&.{ "item", items_yabai.item, "window", id });
-        return;
-    }
-    if (std.mem.eql(u8, name, "created")) {
-        // `control.frameEvent` refuses a block past `control.max_event` and would
-        // drop the whole event, so the name is cut to a width no application name
-        // needs and no comparison here can notice.
-        const application = std.mem.sliceTo(app_name, 0);
-        const kept = application[0..@min(application.len, max_app_name)];
-        _ = control.postEvent(&.{
-            "item",   items_yabai.item, "event", "created",
-            "window", id,               "app",   kept,
-        });
-        return;
-    }
-    _ = control.postEvent(&.{ "item", items_yabai.item });
+    _ = control.postEvent(&.{ "window", id });
 }
 
-/// Widest application name an event carries; see `onWmEvent`.
-const max_app_name = 48;
-
-/// The serve loop's clock, as a C callback: end a phase that has run out, show
-/// the item, and say how long the loop may block next. The loop is the only thread
-/// that runs this; the commands take the timer's own lock to touch it from theirs.
+/// The serve loop's clock, as a C callback: reap exited helpers and say how long
+/// the loop may block next.
 fn onTimer() callconv(.c) u32 {
-    // Detached helpers that have exited are reaped before the wait this loop is
-    // about to commit to; nobody else waits for them, so a zombie would otherwise
-    // be as long-lived as this process.
     const daemon = active_daemon orelse return 0;
     exec.reap(daemon.io);
-
-    // Nothing is pushed to a bar that is not there; the ring does not depend on
-    // the bar at all, which is the point of the timer living in the daemon.
-    const bar = if (daemon.present.load(.monotonic)) daemon.bar else null;
-    daemon.pomodoro.tick(daemon.io, bar);
-
-    // Four things want the clock, and the loop wakes for whichever is soonest.
-    // A held-back yabai refresh reports the wait it still owes, so the loop
-    // wakes when that closes rather than sleeping through it.
-    const graph_wait = daemon.dispatcher.system_items.pollGraphs(daemon.io, bar);
-    const audio_wait = daemon.dispatcher.audio_items.poll(daemon.io, bar);
-    const yabai_wait = daemon.dispatcher.pollYabai();
-    const space_wait = daemon.dispatcher.pollSpaces();
-    return soonest(
-        soonest(
-            soonest(soonest(soonest(daemon.pomodoro.waitMs(daemon.io), daemon.dispatcher.pollUsage()), graph_wait), audio_wait),
-            yabai_wait,
-        ),
-        space_wait,
-    );
-}
-
-/// The sooner of two waits, in the loop's convention that 0 means "nothing
-/// scheduled" rather than "now".
-fn soonest(first: u32, second: u32) u32 {
-    if (first == 0) return second;
-    if (second == 0) return first;
-    return @min(first, second);
+    return 1000;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -325,8 +276,7 @@ pub fn main(init: std.process.Init) !void {
         std.mem.eql(u8, mode, "version") or
         std.mem.eql(u8, mode, "server-mode") or
         std.mem.eql(u8, mode, "grabber") or
-        std.mem.eql(u8, mode, "shadow") or
-        std.mem.eql(u8, mode, "brew"))
+        std.mem.eql(u8, mode, "shadow"))
     {
         return runLocally(init, mode, arguments[2..]);
     }
@@ -436,13 +386,6 @@ fn runLocally(init: std.process.Init, mode: []const u8, args: []const []const u8
         return;
     }
 
-    // The event a shell posts after upgrading Homebrew, naming the item it is about;
-    // see `control.postEvent` for why nothing waits for the work it starts.
-    if (std.mem.eql(u8, mode, "brew")) {
-        _ = control.postEvent(&.{ "item", items_brew.item });
-        return;
-    }
-
     if (std.mem.eql(u8, mode, "grabber")) {
         const payload = grabber.grabber(arena, init.io, args) catch |err| return fail(init.io, err);
         if (payload.len > 0) emit(init.io, .stdout, payload);
@@ -501,39 +444,20 @@ fn runCompletions(init: std.process.Init, args: []const []const u8) !void {
 fn runDaemon(init: std.process.Init) !void {
     const gpa = init.gpa;
     // A daemon started on another bootstrap base is a probe, and the machine it
-    // runs on already has the installed daemon: the bar's items, the key
-    // bindings and the grabber are that one's, and a probe that touched them
-    // would point the live bar at a name that dies with it and run every binding
+    // runs on already has the installed daemon: the key bindings and the grabber
+    // are that one's, and a probe that touched them would run every binding
     // twice. Probes serve their control channel and nothing else.
     const probe = bootstrap.overridden;
 
-    // The event service has to exist before any item is told to use it, and the
-    // control name before a client comes looking for one.
-    const server_port = platform.kx_server_register(bootstrap.event);
+    const server_port = platform.kx_server_register(bootstrap.control);
     if (server_port == 0) return error.BootstrapRegistrationFailed;
-    if (!platform.kx_server_publish(server_port, bootstrap.control)) {
-        return error.BootstrapRegistrationFailed;
-    }
     if (probe) log.warn(
-        "probe daemon: {s}; the bar, the bindings and the grabber stay the installed daemon's",
+        "probe daemon: {s}; the bindings and the grabber stay the installed daemon's",
         .{bootstrap.control},
     );
 
-    var bar = sb.Client.init(gpa, sb.sketchybar_service);
-    defer bar.deinit();
-    // Not a failure: the daemon is launched as an agent, which happens during
-    // login, and SketchyBar may well start later.
-    bar.connect() catch {};
-
-    var yabai_client = try yabai.Client.init(gpa);
-    defer yabai_client.deinit();
-
-    var scratch = std.heap.ArenaAllocator.init(gpa);
-    defer scratch.deinit();
-
-    var icons = app_icons.Mapping.init(gpa);
-    defer icons.deinit();
-    loadIcons(&icons, init.io);
+    var omniwm_client = try omniwm.Client.init(gpa, init.io);
+    defer omniwm_client.deinit();
 
     // Durable state, never a reason to fail: a store that cannot be opened says so
     // once and answers `error.Unavailable`.
@@ -541,81 +465,25 @@ fn runDaemon(init: std.process.Init) !void {
     var store = state.Store.open(init.io, state.Store.defaultPath(&state_path));
     defer store.close();
 
-    // The notifier the shell `pomo` function used: missing one costs the
-    // notifications and nothing else, so it is said once here.
-    var notifier_path: [std.fs.max_path_bytes]u8 = undefined;
-    var timer = pomodoro.Timer{ .store = &store, .notifier = blk: {
-        if (platform.kx_which("terminal-notifier", &notifier_path, notifier_path.len)) {
-            break :blk std.mem.sliceTo(&notifier_path, 0);
-        }
-        log.warn("terminal-notifier is not installed; pomodoro notifications are off", .{});
-        break :blk "";
-    } };
-
     var daemon = Daemon{
         .gpa = gpa,
         .io = init.io,
-        .bar = &bar,
-        .yabai_client = &yabai_client,
-        .pomodoro = &timer,
+        .omniwm_client = &omniwm_client,
         .store = &store,
-        .dispatcher = .{
-            .bar = &bar,
-            .io = init.io,
-            .gpa = gpa,
-            .helper = bootstrap.event,
-            .pomodoro = &timer,
-            .store = &store,
-            .yabai_items = items_yabai.Updater.init(gpa, &yabai_client, &bar, &scratch, &icons),
-            .system_items = items_system.Updater.init(&bar),
-            .audio_items = items_audio.Updater.init(&bar),
-        },
         .started = std.Io.Timestamp.now(init.io, .awake),
     };
     active_daemon = &daemon;
-
-    // The timer is restored whether or not the bar is up: a phase that ran out
-    // while this process was not running starts its successor now.
-    timer.restore(init.io);
-
-    // Hex rewrites its settings file on every model or language switch; watching
-    // it is what makes the language label an event rather than a poll. A machine
-    // without the file starts nothing here, and declares no item either.
-    if (!probe) items_hex.watch(init.io);
-
-    // Applied here as well as by the `apply` command: launchd restarts this agent
-    // on its own, and a restarted daemon listens on a new port, so every item's
-    // `mach_helper` has to be pointed at it again. Not from a probe: its name
-    // dies with the process, and the live bar would send its clicks into nothing.
-    if (!probe) {
-        if (bar.connect()) |_| {
-            daemon.present.store(true, .monotonic);
-            bar_config.apply(&bar, init.io, .{ .helper = bootstrap.event, .store = &store }) catch |err| {
-                log.warn("startup apply failed: {s}", .{@errorName(err)});
-            };
-            // A freshly built bar knows nothing about the state the last one was in.
-            {
-                var restore_state_arena = std.heap.ArenaAllocator.init(gpa);
-                defer restore_state_arena.deinit();
-                var command_context = daemon.commandContext(restore_state_arena.allocator(), &bar);
-                commands.restoreState(&command_context);
-            }
-        } else |_| {}
-    }
 
     // The key bindings, set up last and in two parts, because the engine's tap has
     // to be on this thread while the receive loop needs one of its own: the engine
     // is parsed and its hooks installed here, the loop is handed to a thread, and
     // this thread then runs the engine's run loop. Losing the bindings costs them
-    // and nothing else, so a failure is said once and the bar keeps being served.
+    // and nothing else, so a failure is said once and the daemon keeps serving.
     const bindings = if (probe) false else blk: {
         hotkey.init(gpa, .{
             .io = init.io,
             .store = &store,
-            .yabai_client = &yabai_client,
-            .pomodoro = &timer,
-            .bar_present = &daemon.present,
-            .event_service = bootstrap.event,
+            .omniwm_client = &omniwm_client,
             .started = daemon.started,
         }) catch |err| {
             log.warn("hotkey engine not started: {s}", .{@errorName(err)});
@@ -635,9 +503,9 @@ fn runDaemon(init: std.process.Init) !void {
     }
 
     // The receive loop never returns: the process ends when launchd or a signal
-    // ends it, not when SketchyBar does. Every handler it runs was already
-    // thread-agnostic - commands run on their own workers - so a thread of its own
-    // costs nothing and leaves this one to the engine.
+    // ends it. Every handler it runs is thread-agnostic - commands run on their
+    // own workers - so a thread of its own costs nothing and leaves this one to
+    // the engine.
     const server = std.Thread.spawn(.{}, receiveLoop, .{server_port}) catch |err| {
         log.warn("receive loop not started: {s}", .{@errorName(err)});
         return err;
@@ -675,9 +543,9 @@ fn runDaemon(init: std.process.Init) !void {
             log.warn("hotkey engine stopped: {s}", .{@errorName(err)});
         };
         // The engine's run loop only ends with the engine, and its tap belongs to
-        // this thread: a daemon that keeps serving the bar with the bindings gone
-        // cannot bring them back. Exiting is what the engine's own failure path
-        // asks for - launchd starts the process over, engine included.
+        // this thread: a daemon whose bindings are gone cannot bring them back.
+        // Exiting is what the engine's own failure path asks for - launchd starts
+        // the process over, engine included.
         log.warn("bindings stopped with the engine; exiting so the service restarts", .{});
         std.process.exit(0);
     }
@@ -688,10 +556,10 @@ fn runDaemon(init: std.process.Init) !void {
 /// Ask for the Accessibility grant the native window observers need, then start
 /// them.
 ///
-/// The observers are the daemon's own: without the grant they register nothing, and
-/// the bar's yabai items would keep whatever they last drew - so the one thing this
-/// can do is ask, and wait for the answer. The system's prompt is one click; the
-/// panel beside the Accessibility list is what says which row it is. Once the
+/// The observers are the daemon's own: without the grant they register nothing, so
+/// the one thing this can do is ask, and wait for the answer. The system's prompt
+/// is one click; the panel beside the Accessibility list is what says which row
+/// it is. Once the
 /// deadline passes nothing asks again: a daemon left alone is not a daemon that
 /// keeps opening panes.
 fn convergeAxAccess(daemon: *Daemon) void {
@@ -709,7 +577,7 @@ fn convergeAxAccess(daemon: *Daemon) void {
             guided = true;
             // The panel, never the command: a missing grabber must not put its own
             // install panel in front of this grant.
-            var context_value = daemon.commandContext(scratch.allocator(), daemon.bar);
+            var context_value = daemon.commandContext(scratch.allocator());
             _ = commands.guideAccessibility(&context_value, &.{}) catch |err| {
                 log.warn("the accessibility guide could not be shown: {s}", .{@errorName(err)});
             };
@@ -719,14 +587,11 @@ fn convergeAxAccess(daemon: *Daemon) void {
     log.warn("window events are off: the Accessibility grant is missing", .{});
 }
 
-/// Start the pipe and ask for the paint it would otherwise take an event to cause:
-/// nothing else refreshes the strips on the way up any more.
+/// Start the native window observer pipe.
 fn startWmEvents() void {
     if (!platform.kx_wm_events_start(&onWmEvent)) {
         log.warn("native window events unavailable", .{});
-        return;
     }
-    _ = control.postEvent(&.{ "item", items_yabai.item });
 }
 
 /// How long the loop keeps looking: long enough for a person to read a panel and
@@ -768,7 +633,7 @@ fn convergeGrabber(daemon: *Daemon) void {
         switch (grabber.state(call.allocator(), io)) {
             // Green: the engine's own reconnect asks the grabber to seize after
             // the fact, within two seconds of it coming back, and a reload here
-            // would only reset the mode the bar is showing.
+            // would only reset the hotkey engine's mode.
             .green => return,
             // Older than the binary on disk. Nothing but the job itself can
             // replace it, so ask it to exit and give launchd its throttle
@@ -815,7 +680,7 @@ fn convergeGrabber(daemon: *Daemon) void {
 /// The panel, asked for the way a client asks: the same command, the same choice
 /// between the drag and the install.
 fn showGuide(daemon: *Daemon, arena: std.mem.Allocator) void {
-    var context_value = daemon.commandContext(arena, daemon.bar);
+    var context_value = daemon.commandContext(arena);
     _ = commands.guide(&context_value, &.{}) catch |err| {
         log.warn("the grabber guide could not be shown: {s}", .{@errorName(err)});
     };
@@ -902,30 +767,4 @@ fn fail(io: std.Io, err: anyerror) noreturn {
         else => @errorName(err),
     });
     std.process.exit(1);
-}
-
-/// Read the application -> icon mapping out of the installed app font, located
-/// through CoreText so it is the file the bar renders with. A missing or unreadable
-/// font is not fatal: the mapping stays empty and every application falls back to
-/// `:default:`.
-fn loadIcons(mapping: *app_icons.Mapping, io: std.Io) void {
-    var path: [std.fs.max_path_bytes]u8 = undefined;
-    if (!platform.kx_app_font_path(&path, path.len)) {
-        log.warn("sketchybar-app-font is not installed; app icons fall back to {s}", .{
-            app_icons.default_ligature,
-        });
-        return;
-    }
-
-    const font = std.mem.sliceTo(&path, 0);
-    mapping.load(io, font) catch |err| {
-        log.warn("cannot read app icons from {s}: {s}", .{ font, @errorName(err) });
-        return;
-    };
-
-    log.warn("app icons from {s} ({d} of {d} glyphs mapped)", .{
-        mapping.release,
-        mapping.mapped,
-        mapping.glyphs,
-    });
 }

@@ -2,8 +2,8 @@
 //! contact happens here. `src/platform.h` owns each function's contract.
 
 /// A received block handed to the server, valid only for the duration of the call;
-/// `reply_port` is 0 for SketchyBar's one-way sends, and a handler that answers
-/// from a worker task must take a reference to it first.
+/// `reply_port` is 0 for one-way sends, and a handler that answers from a worker
+/// task must take a reference to it first.
 pub const Handler = *const fn (block: [*:0]const u8, reply_port: u32) callconv(.c) void;
 
 /// Work the loop has to do on a clock; called before the loop blocks, and answers
@@ -24,18 +24,11 @@ pub extern "c" fn kx_send(
 ) i32;
 pub extern "c" fn kx_post(port: u32, argv: [*]const u8, len: usize) i32;
 pub extern "c" fn kx_port_copy(port: u32) u32;
-pub extern "c" fn kx_server_publish(port: u32, name: [*:0]const u8) bool;
 pub extern "c" fn kx_uid() u32;
 pub extern "c" fn kx_console_uid() u32;
 
 /// This process's executable path, for spawning the same binary as a helper.
 pub extern "c" fn kx_self_path(out: [*]u8, cap: usize) bool;
-
-pub extern "c" fn kx_exec_capture(
-    argv: [*]const ?[*:0]const u8,
-    out: [*]u8,
-    cap: usize,
-) i64;
 
 pub extern "c" fn kx_exec_status(argv: [*]const ?[*:0]const u8) i32;
 
@@ -66,55 +59,25 @@ pub extern "c" fn kx_unix_reply(
 
 pub extern "c" fn kx_spawn_detached(argv: [*]const ?[*:0]const u8) i32;
 
+/// Open a streaming Unix-socket connection, send the request, and keep the
+/// descriptor open; each read is bounded by `timeout_ms`. -1 on failure.
+pub extern "c" fn kx_unix_stream_open(
+    path: [*:0]const u8,
+    request: [*]const u8,
+    request_size: usize,
+    timeout_ms: u32,
+) i32;
+
+/// Returns bytes read (> 0), 0 on end of stream, -2 on timeout, -1 on failure.
+pub extern "c" fn kx_unix_stream_read(fd: i32, out: [*]u8, cap: usize) i64;
+
+pub extern "c" fn kx_unix_stream_close(fd: i32) void;
+
 pub extern "c" fn kx_reap(pid: i32) bool;
 
 pub extern "c" fn kx_which(name: [*:0]const u8, out: [*]u8, cap: usize) bool;
 
 pub extern "c" fn kx_env(name: [*:0]const u8, out: [*]u8, cap: usize) bool;
-pub extern "c" fn kx_app_font_path(out: [*]u8, cap: usize) bool;
-pub extern "c" fn kx_battery(percent: *i32, charging: *bool) bool;
-pub extern "c" fn kx_clock(
-    icon: [*]u8,
-    icon_cap: usize,
-    label: [*]u8,
-    label_cap: usize,
-) void;
-
-pub extern "c" fn kx_cpu_load() f64;
-pub extern "c" fn kx_gpu_load() f64;
-/// The two dies' temperatures in Celsius. A die this machine never answered is
-/// written as NaN, so one reading stays usable without the other; false when
-/// neither answered.
-pub extern "c" fn kx_temperatures(cpu_celsius: *f64, gpu_celsius: *f64) bool;
-
-/// Where the audio tap got to, in the order `src/platform.h` spells it. The tap
-/// is the machine's own output audio, mixed down to one stream; `kx_audio_start`
-/// is the call that blocks on the system's permission prompt, so it is never
-/// made from the receive loop.
-pub const AudioStatus = enum(u8) {
-    /// Never asked for, or torn down after a failure.
-    off = 0,
-    /// Asked for; the system has not answered yet.
-    starting = 1,
-    /// Delivering the machine's output audio.
-    running = 2,
-    /// The last attempt did not produce a tap.
-    failed = 3,
-};
-
-pub extern "c" fn kx_audio_start() bool;
-pub extern "c" fn kx_audio_status() u8;
-pub extern "c" fn kx_audio_rate() f64;
-pub extern "c" fn kx_audio_window(out: [*]f32, count: usize) bool;
-pub extern "c" fn kx_net_bytes(received: *u64, sent: *u64) bool;
-
-/// The link the machine is on, in the order `src/platform.h` spells it: no primary
-/// interface at all, Wi-Fi, or anything else.
-pub const Link = enum(u8) { disconnected = 0, wifi = 1, wired = 2 };
-
-pub extern "c" fn kx_net_link() u8;
-pub extern "c" fn kx_dark_mode() bool;
-pub extern "c" fn kx_open_url(url: [*:0]const u8) bool;
 pub extern "c" fn kx_browser_open() bool;
 
 /// Step the keyboard's backlight by `steps` sixteenths; see `src/platform.h`.
@@ -181,17 +144,12 @@ pub extern "c" fn kx_request_input_monitoring() bool;
 /// Spin this thread's main run loop forever: the loop the observers deliver on.
 pub extern "c" fn kx_run_loop_run() void;
 
-/// A compact signature of the desk's spaces - see `src/platform.h`; comparing two
-/// tells whether a space appeared, disappeared or took the focus.
-pub extern "c" fn kx_space_signature(out: [*]u8, cap: usize) bool;
-
-/// The name the system gives a display, which is the name kitty knows it by;
-/// false when no display of that id is attached or the name does not fit `out`.
-pub extern "c" fn kx_display_name(display_id: u32, out: [*]u8, cap: usize) bool;
-
 /// The name of the attached display at `index` of the system's list, answering
 /// false past the end: every name a panel's move could take.
 pub extern "c" fn kx_display_name_at(index: usize, out: [*]u8, cap: usize) bool;
+
+/// The CGDirectDisplayID of the attached display with this localized name.
+pub extern "c" fn kx_display_id_by_name(name: [*:0]const u8, out: *u32) bool;
 
 /// Whether that process has a window on screen right now: the state a quick
 /// access terminal's panel is shown or hidden in.
@@ -221,10 +179,3 @@ pub extern "c" fn kx_guide_run(
     script: ?[*:0]const u8,
     done: ?GuideDone,
 ) bool;
-
-/// A watched file's callback; runs on a queue of its own, so it may post an
-/// event but must not touch the receive loop's state.
-pub const FileEvent = *const fn () callconv(.c) void;
-
-/// Watch `path` for writes and renames; see `src/platform.h`.
-pub extern "c" fn kx_watch_file(path: [*:0]const u8, handler: FileEvent) bool;

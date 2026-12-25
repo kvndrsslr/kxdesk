@@ -1,7 +1,7 @@
 //! Durable state for the daemon: one SQLite database, owned by this process.
 //!
 //! * It never takes the daemon down: a database that cannot be opened leaves a
-//!   store answering `error.Unavailable`, so the bar keeps working.
+//!   store answering `error.Unavailable`, so the daemon keeps working.
 //! * A corrupt database is moved aside rather than repaired, so a wedged file
 //!   cannot wedge the daemon for the rest of its life.
 //! * The header is translated into a Zig module by the build system and linked

@@ -19,9 +19,8 @@
 //!
 //! `showText` is the same window with none of the user's configuration: one the
 //! daemon names itself, whose text it writes itself and whose window prints that
-//! text and hands over a login shell. That is what a bar item with something long
-//! to say - a failed command's output - opens, since the bar's badge cannot carry
-//! it and a terminal can scroll.
+//! text and hands over a login shell. That is what a command with something long
+//! to show - a failed command's output - opens, and the terminal can scroll.
 
 const std = @import("std");
 
@@ -30,7 +29,7 @@ const exec = @import("exec.zig");
 const log = @import("log.zig");
 const platform = @import("platform.zig");
 const timeouts = @import("timeouts.zig");
-const yabai = @import("yabai.zig");
+const omniwm = @import("omniwm.zig");
 
 /// The shared base every terminal inherits, and the directory the terminals' own
 /// configurations live in: both beside `kitty.conf`, in the kitty configuration
@@ -138,19 +137,23 @@ fn moveRequest(buffer: []u8, display: []const u8) ?[]const u8 {
     return std.fmt.bufPrint(buffer, "{s}{s}{s}", .{ move_prefix, display, move_suffix }) catch null;
 }
 
-/// The display a terminal should be brought to: the one the focused window is on,
-/// as the id the window server names it by and the name kitty's panel takes. Null
-/// when nothing can say - yabai not running, nothing focused, or a display kitty
-/// has no name for - which leaves the panel where it is rather than refusing the
-/// toggle over it.
+/// The display a terminal should be brought to: the one OmniWM's interaction
+/// monitor is on, as the id the window server names it by and the name kitty's
+/// panel takes. Null when nothing can say - OmniWM unreachable, no focused
+/// monitor, or a display kitty has no name for - which leaves the panel where it
+/// is rather than refusing the toggle over it.
 pub fn focusedDisplay(
-    client: *yabai.Client,
+    client: *omniwm.Client,
     scratch: std.mem.Allocator,
     buffer: *[max_display_name]u8,
 ) ?Display {
-    const display = (client.focusedDisplayId(scratch) catch return null) orelse return null;
-    if (!platform.kx_display_name(display, buffer, buffer.len)) return null;
-    return .{ .id = display, .name = std.mem.sliceTo(buffer, 0) };
+    const monitor = client.queryFocusedMonitor(scratch) catch return null;
+    const display = monitor.display orelse return null;
+    if (display.name.len == 0) return null;
+    const terminated = std.fmt.bufPrintSentinel(buffer, "{s}", .{display.name}, 0) catch return null;
+    var display_id: u32 = 0;
+    if (!platform.kx_display_id_by_name(terminated.ptr, &display_id)) return null;
+    return .{ .id = display_id, .name = std.mem.sliceTo(buffer, 0) };
 }
 
 /// Show or hide the named terminal: what the `term toggle` command runs, and what
@@ -302,8 +305,8 @@ fn closePanel(io: std.Io, arena: std.mem.Allocator, name: []const u8) void {
 /// Show `text` in a terminal of the given name: the text is written to a file
 /// beside the sockets, the window prints it, and a login shell is handed over on
 /// top of it. Nothing of the user's is involved - the name is the daemon's, and
-/// so is the file - which is what lets an item of the bar open a terminal that is
-/// not one of the configured ones.
+/// so is the file - which is what lets the daemon open a terminal that is not one
+/// of the configured ones.
 ///
 /// A terminal of the same name that is already up is closed first: the window
 /// keeps what it printed, and the text of this call is not the older one.
@@ -416,14 +419,14 @@ fn awaitClosed(io: std.Io, name: []const u8) void {
 /// The `term toggle` command: the word names the terminal, and the toggle itself
 /// is `toggleNamed`. It answers with nothing, like every other action.
 ///
-/// The display is looked up here rather than inside the toggle, because yabai is
-/// what knows where the user is: a machine whose query fails toggles the terminal
-/// where it is, which is where it was.
+/// The display is looked up here rather than inside the toggle, because OmniWM
+/// is what knows where the user is: a machine whose query fails toggles the
+/// terminal where it is, which is where it was.
 pub fn toggle(context: *Context, args: []const []const u8) ![]const u8 {
     const name = if (args.len > 1) args[1] else return error.MissingArgument;
 
     var buffer: [max_display_name]u8 = undefined;
-    const display = focusedDisplay(context.yabai, context.arena, &buffer);
+    const display = focusedDisplay(context.omniwm, context.arena, &buffer);
     try toggleNamed(context.io, context.arena, name, display);
     return "";
 }

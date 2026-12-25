@@ -1,14 +1,10 @@
 //! The daemon's command channel.
 //!
-//! A request is the same NUL-framed block SketchyBar uses for events, except that
-//! its first token is `CMD` - `CMD\0<verb>\0<argument>...\0\0` - while an event
-//! block starts with one of its own `key`/`value` keys and names no response
-//! port, so `postReply` does nothing for it. A reply to the port the request
-//! named is `OK\0<payload>\0` or `ERR\0<message>\0`.
+//! A request is a NUL-framed block: `CMD\0<verb>\0<argument>...\0\0`. A reply to
+//! the port the request named is `OK\0<payload>\0` or `ERR\0<message>\0`.
 //!
-//! The third block is an event a client posts: `EVT\0<key>\0<value>...\0\0`. It
-//! names no response port either, and its tag is what tells the two events apart
-//! - see `postEvent`.
+//! An event is `EVT\0<key>\0<value>...\0\0`: it names no response port either -
+//! see `postEvent`.
 
 const std = @import("std");
 
@@ -51,26 +47,20 @@ const Tokens = struct {
     }
 };
 
-/// Whether `block` is a control request rather than a SketchyBar event.
+/// Whether `block` is a control request.
 pub fn isRequest(block: [*:0]const u8) bool {
     return block[0] == 'C' and std.mem.eql(u8, std.mem.sliceTo(block, 0), tag);
 }
 
-/// First token of an event a *client* posts for the daemon, as opposed to one
-/// SketchyBar addressed to the item that declared `mach_helper`: the same
-/// key/value pairs behind a tag, because an event's first token is `NAME` and
-/// says nothing about who sent it. The tag is what keeps a client event from
-/// being read as proof that a bar is present - the reader of an event block does
-/// exactly that, and only SketchyBar is in a position to prove it.
+/// First token of an event posted for the daemon.
 pub const event_tag = "EVT";
 
-/// Whether `block` is an event a client posted rather than a request or a
-/// SketchyBar event.
+/// Whether `block` is a posted event rather than a request.
 pub fn isEvent(block: [*:0]const u8) bool {
     return block[0] == 'E' and std.mem.eql(u8, std.mem.sliceTo(block, 0), event_tag);
 }
 
-/// `block` without its event tag: the pairs `sb.Env` reads.
+/// `block` without its event tag.
 pub fn eventPayload(block: [*:0]const u8) [*:0]const u8 {
     return @ptrCast(block + event_tag.len + 1);
 }
@@ -102,7 +92,7 @@ pub const Reply = union(enum) {
 const max_reply = 4096;
 
 /// Post `reply` to the port a request asked to be answered on. That port is 0
-/// for SketchyBar's one-way event sends, which have nowhere to answer.
+/// for one-way sends, which have nowhere to answer.
 pub fn postReply(port: u32, reply: Reply) void {
     if (port == 0) return;
 
@@ -174,7 +164,7 @@ pub fn submit(
             // A daemon that is being replaced holds its port for a moment after
             // it stops reading, and the instance that replaces it answers on a
             // new port. One retry finds that instance, rather than failing a key
-            // binding or the bar's `apply` in the middle of a restart.
+            // binding in the middle of a restart.
             if (attempt > 0) return error.DaemonUnavailable;
             std.Io.sleep(io, std.Io.Duration.fromMilliseconds(timeouts.retry_delay_ms), .awake) catch {};
             continue;
@@ -222,10 +212,8 @@ pub fn query(
 const max_event = 256;
 
 /// Post an event to the daemon and return, naming no reply port: the daemon does
-/// the work with nothing waiting on it. The callers are the daemon's own observer
-/// callback, which runs on the main run loop the hotkey engine owns, and the shell
-/// `kxdesk brew refresh` is: neither can wait out the work an event starts - two
-/// yabai queries and a rebuild of every strip.
+/// the work with nothing waiting on it. The caller is the daemon's own observer
+/// callback, which runs on the main run loop the hotkey engine owns.
 ///
 /// `pairs` is the flat `key`, `value`, `key`, `value` the daemon reads. Returns
 /// false when nothing was posted. Unlike `submit` this never asks launchd to

@@ -1,12 +1,6 @@
 // Platform layer for kxdesk: everything that needs C, Objective-C or Mach, so the
-// Zig side stays pure logic. The thin mach transport wraps `vendor/sketchybar.h`
-// (the upstream header from https://github.com/FelixKratz/SketchyBarHelper, whose
-// `static inline` functions are compiled into this translation unit).
-//
-// `kx_server_register()` and `kx_server_serve()` split its `mach_server_begin()` in
-// two, so the `mach_helper` property can be published after the service exists and
-// before the loop starts; the server loop itself is rewritten around two names on
-// one receive port.
+// Zig side stays pure logic. The Mach transport carries NUL-separated request and
+// event blocks in one out-of-line descriptor.
 
 #pragma once
 
@@ -15,13 +9,12 @@
 #include <stdint.h>
 
 /// Received block, valid only for the duration of the call: a NUL-separated
-/// `key\0value\0...\0` event, a `CMD\0verb\0...` request, or SketchyBar's bare
-/// `k` marker.
+/// `key\0value\0...\0` event or a `CMD\0verb\0...` request.
 ///
-/// `reply_port` is where the sender expects an answer, and is 0 for SketchyBar's
-/// one-way sends. The receive loop deallocates it as soon as the handler
-/// returns, so a handler that answers from a worker task must first take a
-/// reference with `kx_port_copy()`.
+/// `reply_port` is where the sender expects an answer, and is 0 for one-way
+/// sends. The receive loop deallocates it as soon as the handler returns, so a
+/// handler that answers from a worker task must first take a reference with
+/// `kx_port_copy()`.
 typedef void (*kx_handler)(const char* block, uint32_t reply_port);
 
 /// Work the loop has to do on a clock rather than on a message, with the wait
@@ -39,22 +32,17 @@ uint32_t kx_bootstrap_lookup(const char* name);
 void kx_port_release(uint32_t port);
 
 /// Register `name` in the bootstrap namespace. Returns the receive port or 0.
-/// Must succeed before SketchyBar is told `mach_helper=<name>`.
 uint32_t kx_server_register(const char* name);
 
 /// Serve until the process ends: receive, dispatch to `handler`, repeat. Never
 /// returns; `timer` is the only thing that ever makes the loop wake up on its own.
-/// SketchyBar's `k` shutdown marker arrives as an ordinary block, and ending the
-/// process on it is the handler's business rather than the loop's - by then the
-/// bar is gone, but the daemon outlives it.
 void kx_server_serve(uint32_t port, kx_handler handler, kx_timer timer);
 
 /// Send a NUL-separated argument vector to a port, copying any response into
-/// `out` (pass NULL to discard it). The buffer must end with two NUL bytes,
-/// matching what the upstream header hands to SketchyBar.
+/// `out` (pass NULL to discard it). The buffer must end with two NUL bytes.
 ///
-/// Safe to call from several tasks at once: unlike the vendored header's
-/// version, nothing here is shared between callers.
+/// Safe to call from several tasks at once: nothing here is shared between
+/// callers.
 ///
 /// Returns the response length; -1 when the message could not be sent, and -2
 /// when it was sent but nothing answered within `timeout_ms`.
@@ -62,9 +50,8 @@ int32_t kx_send(uint32_t port, const char* argv, size_t len, char* out, size_t c
                 uint32_t timeout_ms);
 
 /// Post a NUL-separated argument vector to a port without waiting for a reply.
-/// This is how the daemon answers a request: SketchyBar's own sends work the
-/// same way. `len` counts the trailing NUL bytes the receiver expects, and 0
-/// is returned when the message was sent.
+/// This is how the daemon answers a request. `len` counts the trailing NUL
+/// bytes the receiver expects, and 0 is returned when the message was sent.
 int32_t kx_post(uint32_t port, const char* argv, size_t len);
 
 /// Take an extra reference to a send right, so that it outlives the mach
@@ -73,11 +60,6 @@ int32_t kx_post(uint32_t port, const char* argv, size_t len);
 /// the caller's response port. Release the reference with `kx_port_release()`.
 /// Returns the port, or 0 when the reference could not be taken.
 uint32_t kx_port_copy(uint32_t port);
-
-/// Register an additional bootstrap name for a port that is already
-/// registered, so that one receive port can serve two channels. Returns false
-/// when the registration failed.
-bool kx_server_publish(uint32_t port, const char* name);
 
 /// Real user id of this process, for `launchctl` domain targets.
 uint32_t kx_uid(void);
@@ -89,12 +71,6 @@ uint32_t kx_console_uid(void);
 /// Copy this process's executable path into `out`, for the detached helper a
 /// command starts from the same binary. Returns false when the path does not fit.
 bool kx_self_path(char* out, size_t cap);
-
-/// Run `argv` (NULL-terminated, `argv[0]` is a filesystem path) with stdout
-/// captured into `out` and stderr discarded. Returns the total number of bytes
-/// the child wrote - which may exceed `cap`, signalling truncation - or -1 if
-/// the child could not be spawned. `out` is always NUL-terminated.
-int64_t kx_exec_capture(const char* const argv[], char* out, size_t cap);
 
 /// Run `argv` (NULL-terminated, `argv[0]` is a filesystem path) with its output
 /// discarded and return its exit status. Returns -1 when the child could not be
@@ -124,13 +100,6 @@ bool kx_which(const char* name, char* out, size_t cap);
 /// Copy environment variable `name` into `out`. Returns false when the variable
 /// is unset, empty, or longer than `cap`.
 bool kx_env(const char* name, char* out, size_t cap);
-
-/// Watch the file at `path` for writes and renames, calling `handler` on a
-/// private queue. The path's directory is watched, so an atomic replacement is
-/// reported as the file's own path. Returns false when the file or its directory
-/// is missing, or no stream could be started; the watcher then lives for the
-/// process and is never stopped.
-bool kx_watch_file(const char* path, void (*handler)(void));
 
 /// Send one message to a unix stream socket and read its reply.
 ///
@@ -176,6 +145,18 @@ int64_t kx_unix_reply(
     uint32_t timeout_ms
 );
 
+/// Open a streaming connection to `path`, send `request` whole, and keep the
+/// descriptor open. Each read is bounded by `timeout_ms`; returns -1 on failure.
+int kx_unix_stream_open(const char* path, const void* request, size_t request_size,
+                        uint32_t timeout_ms);
+
+/// Read from a stream opened by `kx_unix_stream_open`. Returns bytes read (> 0),
+/// 0 on end of stream, -2 on a read timeout with no data, and -1 on failure.
+int64_t kx_unix_stream_read(int fd, char* out, size_t cap);
+
+/// Close a stream returned by `kx_unix_stream_open`.
+void kx_unix_stream_close(int fd);
+
 
 /// Whether this process holds the Accessibility grant an event tap needs, as the
 /// engine asks it. False for a build whose grant was stored against a different
@@ -195,12 +176,8 @@ bool kx_secure_input(uint32_t* pid);
 /// main run-loop thread: the handler must only post and return.
 typedef void (*kx_wm_handler)(const char* kind, uint32_t window_id, const char* app_name);
 
-/// Report what windows, spaces and displays do, from the sources yabai itself reads:
-/// an accessibility observer per running application and the workspace's own
-/// notifications. This replaces the action each yabai signal used to run, so nothing
-/// spawns per event. A space created, destroyed or focused is not among them - the
-/// window server's own notifications for that are private SPI whose numbering moves
-/// between macOS versions - and comes from comparing `kx_space_signature` instead.
+/// Report created windows from an accessibility observer per running application
+/// and the workspace's own notifications.
 ///
 /// The registrations are made on the main run loop and this returns before the
 /// first of them - a thread that owns no run loop can call it, but the main thread
@@ -218,111 +195,6 @@ bool kx_ax_request(void);
 /// Run the main run loop of this thread, forever. Every notification the pipe
 /// registers is serviced from it.
 void kx_run_loop_run(void);
-
-/// Write a compact signature of the desk's spaces into `out` - the focused space,
-/// then every display's spaces in order - and report whether it fit. A space created,
-/// destroyed or focused changes it, and nothing else does, so comparing two of these
-/// is how those events are heard: the window server's own notifications for them are
-/// private SPI whose numbering moves between macOS versions. One Mach call, no fork.
-bool kx_space_signature(char* out, size_t cap);
-
-/// Filesystem path of the installed sketchybar-app-font, resolved through
-/// CoreText so it is the same file the bar renders with. Returns false when the
-/// font is not installed.
-bool kx_app_font_path(char* out, size_t cap);
-
-/// Internal battery percentage and whether the machine is drawing from AC.
-/// Returns false when there is no battery (desktop) or it cannot be read.
-bool kx_battery(int32_t* percent, bool* charging);
-
-/// Today's date icon (`%a %d. %b`) and the wall clock label (`%H:%M`),
-/// formatted with the user's locale.
-void kx_clock(char* icon, size_t icon_cap, char* label, size_t label_cap);
-
-/// The share of CPU time that was not idle since the previous call, as a
-/// fraction of one. The first call has nothing to compare against and answers
-/// zero.
-double kx_cpu_load(void);
-
-/// The share of the GPU the accelerator reports as busy, as a fraction of one -
-/// zero when there is no accelerator to ask, as on a machine without one.
-double kx_gpu_load(void);
-
-/// The CPU's and the GPU's die temperature in degrees Celsius, read from the SMC
-/// sensors the system's own tools use. Returns false, without touching the outputs,
-/// until both have been read at least once - a machine with no SMC, or a chip whose
-/// sensor keys are absent. A read that comes back as one of the SMC's placeholders
-/// keeps the last real reading instead of replacing it.
-bool kx_temperatures(double* cpu_celsius, double* gpu_celsius);
-
-/// Where the audio tap got to.
-enum {
-  /// Never asked for, or torn down after a failure.
-  KX_AUDIO_OFF = 0,
-  /// Asked for; the system has not answered yet.
-  KX_AUDIO_STARTING = 1,
-  /// Delivering the machine's output audio.
-  KX_AUDIO_RUNNING = 2,
-  /// The last attempt did not produce a tap.
-  KX_AUDIO_FAILED = 3,
-};
-
-/// Start tapping the audio the machine is playing - every process's output,
-/// mixed down to one stream - for the bar's spectrum.
-///
-/// This is the call that blocks: the first time a process asks, the system puts
-/// up its System Audio Recording permission prompt and this waits for the
-/// answer, which is why the caller must be a task of its own and never the
-/// receive loop. `kx_audio_status()` says where it got to.
-///
-/// Idempotent: a running tap is left alone, and one that failed is built again
-/// from nothing. Returns whether the tap is running when it returns.
-bool kx_audio_start(void);
-
-/// `KX_AUDIO_*` for the tap.
-uint8_t kx_audio_status(void);
-
-/// The rate the tap delivers at, in Hz - 0 while it is not running. The tap
-/// follows the machine's output device, so this changes with it, which is what
-/// makes the spectrum's own frequency axis move with it too.
-double kx_audio_rate(void);
-
-/// Copy the newest `count` mono samples of the tapped stream into `out`, oldest
-/// first. Returns false when the tap is not running; a window the tap has not
-/// filled yet is zeroes, so the frames before it has started are silence rather
-/// than a jump in the spectrum.
-bool kx_audio_window(float* out, size_t count);
-
-/// Cumulative bytes the machine's links have received and transmitted, summed
-/// over the interfaces that carry the user's traffic: loopback, the tunnels and
-/// bridges that run over an already-counted link, and the radio's peer-to-peer
-/// interfaces are left out, so that nothing is counted twice - and `awdl0` in
-/// particular reports bursts that never left the machine.
-///
-/// The counters are cumulative, so they only mean anything as a difference
-/// between two readings. Returns false when the interface list could not be
-/// read.
-bool kx_net_bytes(uint64_t* received, uint64_t* sent);
-
-/// The link the machine is on, for the bar's link icon.
-enum {
-  /// No primary interface: nothing is connected.
-  KX_NET_LINK_DISCONNECTED = 0,
-  KX_NET_LINK_WIFI = 1,
-  KX_NET_LINK_WIRED = 2,
-};
-
-/// Which of those the machine is on, from the system's own record of the primary
-/// interface and the kernel's record of its media. No packet is sent and no
-/// permission is asked for.
-uint8_t kx_net_link(void);
-
-/// Whether the system appearance is dark, read from the preference the system
-/// records it in. Needs no Apple Event, so it needs no permission.
-bool kx_dark_mode(void);
-
-/// Open a URL with the user's default handler.
-bool kx_open_url(const char* url);
 
 /// Raise the default browser, launching it when it is not running. The handler
 /// is the system's default browser for an `https` URL, so it follows whichever
@@ -344,23 +216,15 @@ bool kx_backlight_step(int32_t steps);
 /// terminated.
 bool kx_clipboard_set(const char* text);
 
-/// Copy the name the system gives the display with this `CGDirectDisplayID` into
-/// `out`. Returns false when no display of that id is attached, or when the name
-/// does not fit in `cap`.
-///
-/// This is the name kitty knows a display by: the panel kitten's
-/// `--output-name list` prints exactly these strings, in the same order, and a
-/// panel's `output_name` takes one of them. Naming a display is therefore what
-/// brings a quick access terminal to it - the remote control protocol has no
-/// command that moves a panel to the monitor the user is at.
-bool kx_display_name(uint32_t display_id, char* out, size_t cap);
-
 /// Copy the name of the attached display at `index` of the system's own list into
-/// `out`, answering false when there are no more displays. The list is the one
-/// `kx_display_name` reads by id, so this is the way a caller that only has a
-/// display id can ask for every name a panel might take - the fallback of a move
-/// whose name did not land.
+/// `out`, answering false when there are no more displays. This is the way a
+/// caller that only has a display id can ask for every name a panel might take -
+/// the fallback of a move whose name did not land.
 bool kx_display_name_at(size_t index, char* out, size_t cap);
+
+/// The `CGDirectDisplayID` of the attached display named `name`, matching the
+/// system's localized name; false when no attached display carries that name.
+bool kx_display_id_by_name(const char* name, uint32_t* out);
 
 /// Whether the process of this pid has a window on screen right now.
 ///

@@ -45,10 +45,18 @@ extern char** environ;
 
 #include "platform.h"
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wsign-compare"
-#include "sketchybar.h"
-#pragma clang diagnostic pop
+/// Mach messages carry the NUL-separated request/event block as one OOL blob:
+/// `key\0value\0...\0` or `CMD\0verb\0...\0`.
+struct kx_mach_message {
+  mach_msg_header_t header;
+  mach_msg_size_t msgh_descriptor_count;
+  mach_msg_ool_descriptor_t descriptor;
+};
+
+struct kx_mach_buffer {
+  struct kx_mach_message message;
+  mach_msg_trailer_t trailer;
+};
 
 uint32_t kx_bootstrap_lookup(const char* name) {
   mach_port_t bs_port;
@@ -107,21 +115,6 @@ uint32_t kx_server_register(const char* name) {
   return (uint32_t)port;
 }
 
-bool kx_server_publish(uint32_t port, const char* name) {
-  if (!port || !name) return false;
-
-  mach_port_t bs_port;
-  if (task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &bs_port) != KERN_SUCCESS) {
-    return false;
-  }
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  kern_return_t rc = bootstrap_register(bs_port, (char*)name, (mach_port_t)port);
-#pragma clang diagnostic pop
-  return rc == KERN_SUCCESS;
-}
-
 uint32_t kx_uid(void) {
   return (uint32_t)getuid();
 }
@@ -157,14 +150,14 @@ bool kx_self_path(char* out, size_t cap) {
 /// to destroy. This is the vendored `mach_receive_message` with a caller-chosen
 /// timeout (its own is fixed at a second), and the buffer is zeroed first, as there,
 /// so a failed receive leaves `address` NULL rather than stale.
-static bool kx_server_receive(uint32_t port, struct mach_buffer* buffer,
+static bool kx_server_receive(uint32_t port, struct kx_mach_buffer* buffer,
                               uint32_t timeout_ms) {
-  *buffer = (struct mach_buffer) { 0 };
+  *buffer = (struct kx_mach_buffer) { 0 };
 
   mach_msg_return_t rc = mach_msg(&buffer->message.header,
                                   MACH_RCV_MSG | (timeout_ms ? MACH_RCV_TIMEOUT : 0),
                                   0,
-                                  sizeof(struct mach_buffer),
+                                  sizeof(struct kx_mach_buffer),
                                   (mach_port_t)port,
                                   timeout_ms ? (mach_msg_timeout_t)timeout_ms
                                              : MACH_MSG_TIMEOUT_NONE,
@@ -181,10 +174,8 @@ static bool kx_server_receive(uint32_t port, struct mach_buffer* buffer,
 void kx_server_serve(uint32_t port, kx_handler handler, kx_timer timer) {
   // A receive that blocks until a message arrives or the timer says it has
   // something to do; with no timer running the wait is infinite, so an idle daemon
-  // wakes for nothing at all. SketchyBar's `k` shutdown marker arrives as an
-  // ordinary 2-byte block and is handed to the handler, which records that the bar
-  // is gone - not a reason to exit, since this process outlives the bar.
-  struct mach_buffer buffer;
+  // wakes for nothing at all.
+  struct kx_mach_buffer buffer;
   for (;;) {
     // Asked before the wait rather than after it, so the timer's own work - and
     // anything it has to show - happens before the loop commits to blocking.
@@ -203,17 +194,17 @@ void kx_server_serve(uint32_t port, kx_handler handler, kx_timer timer) {
 int32_t kx_post(uint32_t port, const char* argv, size_t len) {
   if (!port || !argv) return -1;
 
-  // The one-way half of the vendored header's send: no response port is named,
-  // so the receiver's `msgh_remote_port` comes back as MACH_PORT_NULL and the
-  // reply rules in `control.zig` know there is nowhere to answer.
-  struct mach_message msg = { 0 };
+  // A one-way send: no response port is named, so the receiver's
+  // `msgh_remote_port` comes back as MACH_PORT_NULL and the reply rules in
+  // `control.zig` know there is nowhere to answer.
+  struct kx_mach_message msg = { 0 };
   msg.header.msgh_remote_port = (mach_port_t)port;
   msg.header.msgh_bits = MACH_MSGH_BITS_SET(MACH_MSG_TYPE_COPY_SEND
                                             & MACH_MSGH_BITS_REMOTE_MASK,
                                             0,
                                             0,
                                             MACH_MSGH_BITS_COMPLEX       );
-  msg.header.msgh_size = sizeof(struct mach_message);
+  msg.header.msgh_size = sizeof(struct kx_mach_message);
   msg.msgh_descriptor_count = 1;
   msg.descriptor.address = (void*)argv;
   msg.descriptor.size = (mach_msg_size_t)len;
@@ -223,7 +214,7 @@ int32_t kx_post(uint32_t port, const char* argv, size_t len) {
 
   mach_msg_return_t rc = mach_msg(&msg.header,
                                   MACH_SEND_MSG,
-                                  sizeof(struct mach_message),
+                                  sizeof(struct kx_mach_message),
                                   0,
                                   MACH_PORT_NULL,
                                   MACH_MSG_TIMEOUT_NONE,
@@ -249,10 +240,8 @@ int32_t kx_send(uint32_t port, const char* argv, size_t len, char* out, size_t c
                 uint32_t timeout_ms) {
   if (!port) return -1;
 
-  // This is the vendored header's send, written out so that nothing is shared
-  // between callers: the header keeps the response in a static buffer, and
-  // serialising that under a lock would let one slow response - SketchyBar
-  // applies messages on its own thread - hold up every other sender.
+  // Nothing here is shared between callers: each send owns its response port
+  // and buffer, so one slow response cannot hold up every other sender.
   mach_port_name_t task = mach_task_self();
   mach_port_t response_port = MACH_PORT_NULL;
   if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &response_port) != KERN_SUCCESS) return -1;
@@ -262,7 +251,7 @@ int32_t kx_send(uint32_t port, const char* argv, size_t len, char* out, size_t c
     return -1;
   }
 
-  struct mach_message msg = { 0 };
+  struct kx_mach_message msg = { 0 };
   msg.header.msgh_remote_port = (mach_port_t)port;
   msg.header.msgh_local_port = response_port;
   msg.header.msgh_id = response_port;
@@ -270,7 +259,7 @@ int32_t kx_send(uint32_t port, const char* argv, size_t len, char* out, size_t c
                                             MACH_MSG_TYPE_MAKE_SEND,
                                             0,
                                             MACH_MSGH_BITS_COMPLEX       );
-  msg.header.msgh_size = sizeof(struct mach_message);
+  msg.header.msgh_size = sizeof(struct kx_mach_message);
   msg.msgh_descriptor_count = 1;
   msg.descriptor.address = (void*)argv;
   msg.descriptor.size = (mach_msg_size_t)len;
@@ -279,13 +268,13 @@ int32_t kx_send(uint32_t port, const char* argv, size_t len, char* out, size_t c
   msg.descriptor.type = MACH_MSG_OOL_DESCRIPTOR;
 
   int32_t written = -1;
-  if (mach_msg(&msg.header, MACH_SEND_MSG, sizeof(struct mach_message), 0,
+  if (mach_msg(&msg.header, MACH_SEND_MSG, sizeof(struct kx_mach_message), 0,
                MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) == KERN_SUCCESS) {
-    struct mach_buffer buffer = { 0 };
+    struct kx_mach_buffer buffer = { 0 };
     mach_msg_return_t received = mach_msg(&buffer.message.header,
                                           MACH_RCV_MSG | MACH_RCV_TIMEOUT,
                                           0,
-                                          sizeof(struct mach_buffer),
+                                          sizeof(struct kx_mach_buffer),
                                           response_port,
                                           timeout_ms,
                                           MACH_PORT_NULL               );
@@ -296,10 +285,10 @@ int32_t kx_send(uint32_t port, const char* argv, size_t len, char* out, size_t c
     if (received == MACH_MSG_SUCCESS && buffer.message.descriptor.address) {
       const char* response = (const char*)buffer.message.descriptor.address;
 
-      // The reply is a block, not a C string: SketchyBar answers with JSON and
-      // the daemon answers with `OK\0<payload>`, so the whole thing has to be
-      // copied and only the terminating NUL dropped. Going through `strlen`
-      // would stop at the tag of a framed reply.
+      // The reply is a block, not a C string: the daemon answers with
+      // `OK\0<payload>`, so the whole thing has to be copied and only the
+      // terminating NUL dropped. Going through `strlen` would stop at the tag of
+      // a framed reply.
       size_t length = (size_t)buffer.message.descriptor.size;
       while (length > 0 && response[length - 1] == '\0') length--;
 
@@ -316,56 +305,6 @@ int32_t kx_send(uint32_t port, const char* argv, size_t len, char* out, size_t c
   mach_port_mod_refs(task, response_port, MACH_PORT_RIGHT_RECEIVE, -1);
   mach_port_deallocate(task, response_port);
   return written;
-}
-
-int64_t kx_exec_capture(const char* const argv[], char* out, size_t cap) {
-  if (cap == 0) return -1;
-
-  int fds[2];
-  if (pipe(fds) != 0) return -1;
-
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
-  posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-  posix_spawn_file_actions_addclose(&actions, fds[0]);
-  posix_spawn_file_actions_addclose(&actions, fds[1]);
-
-  pid_t pid = 0;
-  int rc = posix_spawn(&pid, argv[0], &actions, NULL, (char* const*)argv, environ);
-  posix_spawn_file_actions_destroy(&actions);
-  close(fds[1]);
-
-  if (rc != 0) {
-    close(fds[0]);
-    return -1;
-  }
-
-  int64_t total = 0;
-  for (;;) {
-    char scratch[16384];
-    ssize_t n = read(fds[0], scratch, sizeof(scratch));
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    if (n == 0) break;
-
-    if ((size_t)total < cap) {
-      size_t take = cap - (size_t)total;
-      if (take > (size_t)n) take = (size_t)n;
-      memcpy(out + total, scratch, take);
-    }
-    total += n;
-  }
-  close(fds[0]);
-
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-
-  out[(size_t)total < cap ? (size_t)total : cap - 1] = '\0';
-  return total;
 }
 
 int32_t kx_exec_status(const char* const argv[]) {
@@ -520,8 +459,7 @@ int64_t kx_socket_message(const char* path, const void* request, size_t request_
   if (fd == -1) return -1;
 
   /* The peer reads the length it was given and stops there, so this is only for
-   * one that reads on: the write side ends, exactly as yabai's own client ends
-   * it. */
+   * one that reads on: end the write side. */
   shutdown(fd, SHUT_WR);
 
   int64_t total = 0;
@@ -586,6 +524,40 @@ int64_t kx_unix_reply(const char* path, const void* request, size_t request_size
 
   out[(size_t)total < cap ? (size_t)total : cap - 1] = '\0';
   return total;
+}
+
+/* One connection to a streaming peer: connect, send the request whole, and keep
+ * the descriptor open for the reads that follow. `timeout_ms` bounds each read,
+ * so an event stream that goes quiet does not park the reader forever. */
+int kx_unix_stream_open(const char* path, const void* request, size_t request_size,
+                        uint32_t timeout_ms) {
+  int fd = kx_unix_connect(path, request, request_size);
+  if (fd == -1) return -1;
+
+  struct timeval timeout = {
+      .tv_sec = (time_t)(timeout_ms / 1000),
+      .tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000),
+  };
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  return fd;
+}
+
+/* Returns bytes read (> 0), 0 on end of stream, -2 when the read timed out
+ * without data, and -1 on any other failure. */
+int64_t kx_unix_stream_read(int fd, char* out, size_t cap) {
+  if (fd < 0 || !out || cap == 0) return -1;
+  for (;;) {
+    ssize_t n = recv(fd, out, cap, 0);
+    if (n > 0) return (int64_t)n;
+    if (n == 0) return 0;
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
+    return -1;
+  }
+}
+
+void kx_unix_stream_close(int fd) {
+  if (fd >= 0) close(fd);
 }
 
 
@@ -658,25 +630,9 @@ void kx_run_loop_run(void) {
   CFRunLoopRun();
 }
 
-/* The private pieces yabai uses for the same job: the window id behind an
-   accessibility element, and the window server's space queries. Neither is in a
-   public header, and SkyLight has no linkable stub on disk - its image lives in the
-   shared cache and only the SDK's `.tbd` names it - so each is resolved once, at
-   first use. */
+/* The window id behind an accessibility element: not in a public header, so it
+   is resolved once from the default search order. */
 typedef AXError (*kx_ax_window_id)(AXUIElementRef element, uint32_t* window_id);
-typedef int (*kx_sls_connection)(void);
-typedef uint64_t (*kx_sls_active_space)(int connection);
-typedef CFArrayRef (*kx_sls_display_spaces)(int connection);
-
-static void* kx_wm_sls_image(void) {
-  static void* image;
-  static bool looked = false;
-  if (!looked) {
-    looked = true;
-    image = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
-  }
-  return image;
-}
 
 static AXError kx_wm_element_window(AXUIElementRef element, uint32_t* window_id) {
   static kx_ax_window_id get_window;
@@ -690,68 +646,6 @@ static AXError kx_wm_element_window(AXUIElementRef element, uint32_t* window_id)
   }
   if (get_window == NULL) return kAXErrorNotImplemented;
   return get_window(element, window_id);
-}
-
-/* A compact signature of the desk's spaces - the focused space, then every display's
-   spaces in order - for telling whether a space appeared, disappeared or took the
-   focus. The window server's *notifications* for these are private SPI whose
-   numbering moves between macOS versions, and the four types yabai's table names
-   deliver nothing on darwin 27; these two queries answer exactly, so the desk is
-   compared instead of listened to. One Mach call, not a yabai query: nothing forks. */
-bool kx_space_signature(char* out, size_t cap) {
-  if (out == NULL || cap == 0) return false;
-
-  static kx_sls_connection main_connection;
-  static kx_sls_active_space active_space;
-  static kx_sls_display_spaces display_spaces;
-  static bool looked = false;
-  if (!looked) {
-    looked = true;
-    main_connection = (kx_sls_connection)dlsym(kx_wm_sls_image(), "SLSMainConnectionID");
-    active_space = (kx_sls_active_space)dlsym(kx_wm_sls_image(), "SLSGetActiveSpace");
-    display_spaces = (kx_sls_display_spaces)dlsym(kx_wm_sls_image(), "SLSCopyManagedDisplaySpaces");
-  }
-  if (main_connection == NULL || active_space == NULL || display_spaces == NULL) return false;
-
-  int connection = main_connection();
-  CFArrayRef displays = display_spaces(connection);
-  if (displays == NULL) return false;
-
-  char buffer[256];
-  size_t caret = 0;
-  int written = snprintf(buffer, sizeof buffer, "%llu",
-                         (unsigned long long)active_space(connection));
-  bool ok = written > 0 && (size_t)written < sizeof buffer;
-  if (ok) caret = (size_t)written;
-
-  CFIndex count = CFArrayGetCount(displays);
-  for (CFIndex i = 0; ok && i < count; i++) {
-    NSDictionary* display = (__bridge NSDictionary*)CFArrayGetValueAtIndex(displays, i);
-    NSArray* spaces = display[@"Spaces"];
-    if ([spaces isKindOfClass:[NSArray class]]) {
-      for (NSDictionary* space in spaces) {
-        if (![space isKindOfClass:[NSDictionary class]]) continue;
-        NSNumber* identifier = space[@"ManagedSpaceID"];
-        if (![identifier isKindOfClass:[NSNumber class]]) continue;
-        written = snprintf(buffer + caret, sizeof buffer - caret, ",%lld",
-                           identifier.longLongValue);
-        if (written < 0 || (size_t)written >= sizeof buffer - caret) {
-          ok = false;
-          break;
-        }
-        caret += (size_t)written;
-      }
-    }
-    written = snprintf(buffer + caret, sizeof buffer - caret, "|");
-    if (written < 0 || (size_t)written >= sizeof buffer - caret) ok = false;
-    else caret += (size_t)written;
-  }
-  CFRelease(displays);
-
-  if (!ok || caret + 1 > cap) return false;
-  memcpy(out, buffer, caret);
-  out[caret] = '\0';
-  return true;
 }
 
 /* Applications the pipe observes at once. An application past this is simply not
@@ -948,7 +842,7 @@ static const char* kx_wm_application_name(NSRunningApplication* application) {
 
 /* The workspace's own notifications: launches and terminates drive the observers,
    and the rest are full refreshes. The display notification is spelled as a string
-   because it is not in the SDK headers - the same spelling SketchyBar registers. */
+   because it is not in the SDK headers. */
 static void kx_wm_observe_workspace(void) {
   NSNotificationCenter* center = [[NSWorkspace sharedWorkspace] notificationCenter];
   NSMutableArray* tokens = [NSMutableArray array];
@@ -1029,735 +923,6 @@ bool kx_wm_events_start(kx_wm_handler handler) {
   });
   CFRunLoopWakeUp(CFRunLoopGetMain());
   return true;
-}
-
-bool kx_app_font_path(char* out, size_t cap) {
-  // A descriptor match, rather than CTFontCreateWithName, because the latter
-  // silently substitutes a different font when the requested one is missing.
-  const void* keys[] = { kCTFontFamilyNameAttribute };
-  const void* values[] = { CFSTR("sketchybar-app-font") };
-  CFDictionaryRef attributes = CFDictionaryCreate(NULL, keys, values, 1,
-                                                 &kCFTypeDictionaryKeyCallBacks,
-                                                 &kCFTypeDictionaryValueCallBacks);
-  if (!attributes) return false;
-
-  CTFontDescriptorRef requested = CTFontDescriptorCreateWithAttributes(attributes);
-  CFRelease(attributes);
-  if (!requested) return false;
-
-  CTFontDescriptorRef matched = CTFontDescriptorCreateMatchingFontDescriptor(requested, NULL);
-  CFRelease(requested);
-  if (!matched) return false;
-
-  bool ok = false;
-  CFURLRef url = (CFURLRef)CTFontDescriptorCopyAttribute(matched, kCTFontURLAttribute);
-  CFRelease(matched);
-  if (url) {
-    CFStringRef path = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
-    CFRelease(url);
-    if (path) {
-      ok = CFStringGetCString(path, out, (CFIndex)cap, kCFStringEncodingUTF8);
-      CFRelease(path);
-    }
-  }
-
-  return ok;
-}
-
-bool kx_battery(int32_t* percent, bool* charging) {
-  CFTypeRef blob = IOPSCopyPowerSourcesInfo();
-  if (!blob) return false;
-
-  bool ok = false;
-  CFArrayRef sources = IOPSCopyPowerSourcesList(blob);
-  if (sources && CFArrayGetCount(sources) > 0) {
-    CFDictionaryRef description =
-        IOPSGetPowerSourceDescription(blob, CFArrayGetValueAtIndex(sources, 0));
-    if (description) {
-      CFNumberRef current = CFDictionaryGetValue(description, CFSTR(kIOPSCurrentCapacityKey));
-      CFNumberRef max = CFDictionaryGetValue(description, CFSTR(kIOPSMaxCapacityKey));
-      CFStringRef state = CFDictionaryGetValue(description, CFSTR(kIOPSPowerSourceStateKey));
-
-      int current_value = 0;
-      int max_value = 0;
-      if (current) CFNumberGetValue(current, kCFNumberIntType, &current_value);
-      if (max) CFNumberGetValue(max, kCFNumberIntType, &max_value);
-
-      if (max_value > 0) {
-        *percent = (int32_t)(((int64_t)current_value * 100 + max_value / 2) / max_value);
-        *charging = state && CFEqual(state, CFSTR(kIOPSACPowerValue));
-        ok = true;
-      }
-    }
-  }
-
-  if (sources) CFRelease(sources);
-  CFRelease(blob);
-  return ok;
-}
-
-void kx_clock(char* icon, size_t icon_cap, char* label, size_t label_cap) {
-  static bool locale_ready = false;
-  if (!locale_ready) {
-    setlocale(LC_TIME, "");
-    locale_ready = true;
-  }
-
-  time_t now = time(NULL);
-  struct tm local;
-  localtime_r(&now, &local);
-
-  strftime(icon, icon_cap, "%a %d. %b", &local);
-  strftime(label, label_cap, "%H:%M", &local);
-}
-
-double kx_cpu_load(void) {
-  // Ticks are cumulative, so there is no "current" CPU usage to read: what is
-  // asked for is the rate between two readings, which is why this remembers the
-  // last one. Mach's own accounting is the source; nothing is forked.
-  static host_cpu_load_info_data_t previous;
-  static bool have_previous = false;
-
-  host_cpu_load_info_data_t current;
-  mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-  if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO,
-                      (host_info_t)&current, &count) != KERN_SUCCESS) {
-    return 0.0;
-  }
-
-  if (!have_previous) {
-    previous = current;
-    have_previous = true;
-    return 0.0;
-  }
-
-  // The counters are 32-bit and wrap, so the differences are taken unsigned.
-  natural_t busy = 0;
-  natural_t total = 0;
-  for (int i = 0; i < CPU_STATE_MAX; i++) {
-    natural_t delta = current.cpu_ticks[i] - previous.cpu_ticks[i];
-    total += delta;
-    if (i != CPU_STATE_IDLE) busy += delta;
-  }
-  previous = current;
-
-  if (total == 0) return 0.0;
-  return (double)busy / (double)total;
-}
-
-double kx_gpu_load(void) {
-  // "Device Utilization %" in the driver's performance dictionary is the
-  // instantaneous figure the system's own tools show: unlike the CPU's tick
-  // counters there is nothing to difference, one read is the answer. All IOKit, in
-  // this process - no fork, no permission to ask for.
-  io_iterator_t services = 0;
-  if (IOServiceGetMatchingServices(kIOMainPortDefault,
-                                   IOServiceMatching("IOAccelerator"),
-                                   &services) != KERN_SUCCESS) {
-    return 0.0;
-  }
-
-  double percent = 0.0;
-  io_registry_entry_t accelerator = IOIteratorNext(services);
-  if (accelerator) {
-    CFTypeRef statistics = IORegistryEntryCreateCFProperty(accelerator,
-                                                           CFSTR("PerformanceStatistics"),
-                                                           kCFAllocatorDefault,
-                                                           0);
-    if (statistics && CFGetTypeID(statistics) == CFDictionaryGetTypeID()) {
-      CFTypeRef utilization = CFDictionaryGetValue((CFDictionaryRef)statistics,
-                                                   CFSTR("Device Utilization %"));
-      if (utilization && CFGetTypeID(utilization) == CFNumberGetTypeID()) {
-        CFNumberGetValue((CFNumberRef)utilization, kCFNumberDoubleType, &percent);
-      }
-    }
-    if (statistics) CFRelease(statistics);
-    IOObjectRelease(accelerator);
-  }
-  IOObjectRelease(services);
-
-  return percent / 100.0;
-}
-
-/// The SMC's key-data structure, byte for byte: the kernel fills a reply through
-/// this layout, so its 80-byte shape is the interface.
-typedef struct {
-  uint32_t key;
-  struct {
-    char major, minor, build, reserved;
-    uint16_t release;
-  } vers;
-  struct {
-    uint16_t version, length;
-    uint32_t cpuPLimit, gpuPLimit, memPLimit;
-  } pLimitData;
-  struct {
-    uint32_t dataSize, dataType;
-    char dataAttributes;
-  } keyInfo;
-  char result, status, data8;
-  uint32_t data32;
-  char bytes[32];
-} kx_smc_key_data_t;
-
-_Static_assert(sizeof(kx_smc_key_data_t) == 80, "the SMC user client's own layout");
-
-/// The two commands a read takes: the key's metadata, then its bytes at the size
-/// that metadata gives.
-enum {
-  kx_smc_read_bytes = 5,
-  kx_smc_read_key_info = 9,
-  /// The selector every one of those commands goes through.
-  kx_smc_index = 2,
-};
-
-static io_connect_t kx_smc_connection = 0;
-static bool kx_smc_opened = false;
-
-/// Connect to the SMC once; the connection lives as long as the process. A key's
-/// size and type never change either, so the round trip that asks for them is paid
-/// once per key - a machine answers only its own generation's handful, and the
-/// keys it does not have are never asked for again either.
-#define KX_SMC_KEY_CACHE 96
-static struct {
-  uint32_t key;
-  /// Zero for a key this machine does not have, so it is not asked for again.
-  uint32_t size;
-} kx_smc_cache[KX_SMC_KEY_CACHE];
-static size_t kx_smc_cache_count = 0;
-
-static bool kx_smc_open(void) {
-  if (kx_smc_opened) return kx_smc_connection != 0;
-  kx_smc_opened = true;
-
-  io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
-                                                     IOServiceMatching("AppleSMC"));
-  if (!service) return false;
-  kern_return_t opened = IOServiceOpen(service, mach_task_self(), 0,
-                                       &kx_smc_connection);
-  IOObjectRelease(service);
-  if (opened != KERN_SUCCESS) {
-    kx_smc_connection = 0;
-    return false;
-  }
-  return true;
-}
-
-static uint32_t kx_smc_fourcc(const char* key) {
-  return ((uint32_t)(uint8_t)key[0] << 24) | ((uint32_t)(uint8_t)key[1] << 16) |
-         ((uint32_t)(uint8_t)key[2] << 8) | (uint32_t)(uint8_t)key[3];
-}
-
-static kern_return_t kx_smc_call(kx_smc_key_data_t* input,
-                                 kx_smc_key_data_t* output) {
-  size_t output_size = sizeof(*output);
-  return IOConnectCallStructMethod(kx_smc_connection, kx_smc_index, input,
-                                   sizeof(*input), output, &output_size);
-}
-
-/// A key's data size, or false when the machine has no such key.
-static bool kx_smc_key_size(uint32_t key, uint32_t* size) {
-  for (size_t i = 0; i < kx_smc_cache_count; i++) {
-    if (kx_smc_cache[i].key == key) {
-      *size = kx_smc_cache[i].size;
-      return *size != 0;
-    }
-  }
-
-  kx_smc_key_data_t input = {0};
-  kx_smc_key_data_t output = {0};
-  input.key = key;
-  input.data8 = kx_smc_read_key_info;
-  uint32_t found = 0;
-  if (kx_smc_call(&input, &output) == KERN_SUCCESS && output.result == 0) {
-    found = output.keyInfo.dataSize;
-  }
-
-  if (kx_smc_cache_count < KX_SMC_KEY_CACHE) {
-    kx_smc_cache[kx_smc_cache_count].key = key;
-    kx_smc_cache[kx_smc_cache_count].size = found;
-    kx_smc_cache_count++;
-  }
-  *size = found;
-  return found != 0;
-}
-
-/// One temperature sensor, as the little-endian float an `flt ` key carries.
-/// False when the key is absent, the read failed, or it is not a four-byte float.
-static bool kx_smc_temperature(const char* key, double* celsius) {
-  uint32_t size = 0;
-  if (!kx_smc_key_size(kx_smc_fourcc(key), &size)) return false;
-  if (size != sizeof(float)) return false;
-
-  kx_smc_key_data_t input = {0};
-  kx_smc_key_data_t output = {0};
-  input.key = kx_smc_fourcc(key);
-  input.keyInfo.dataSize = size;
-  input.data8 = kx_smc_read_bytes;
-  if (kx_smc_call(&input, &output) != KERN_SUCCESS) return false;
-  if (output.result != 0) return false;
-
-  float value;
-  memcpy(&value, output.bytes, sizeof(value));
-  if (!isfinite(value)) return false;
-  *celsius = (double)value;
-  return true;
-}
-
-/// One bank of sensors, and whether it holds this cycle's readings. The SMC scans
-/// its sensor array in halves: a half it has not scanned yet answers with one
-/// repeated placeholder - 0, 2.2, 3.4 or 40 - rather than a temperature. A real
-/// half never reports one identical value across its sensors, so a bank counts
-/// only when at least `minimum` of its readings are in range and not all equal,
-/// and its reading is then its hottest sensor.
-static bool kx_smc_bank(const char* const* keys, size_t count, size_t minimum,
-                        double* celsius) {
-  double first = 0.0;
-  double hottest = 0.0;
-  size_t readings = 0;
-  bool identical = true;
-
-  for (size_t i = 0; i < count; i++) {
-    double value;
-    if (!kx_smc_temperature(keys[i], &value)) continue;
-    if (!(value > 10.0 && value < 120.0)) continue;
-    if (readings == 0) {
-      first = value;
-    } else if (value != first) {
-      identical = false;
-    }
-    if (readings == 0 || value > hottest) hottest = value;
-    readings++;
-  }
-
-  if (readings < minimum || identical) return false;
-  *celsius = hottest;
-  return true;
-}
-
-/// The CPU core sensors, in the two halves the SMC scans: the performance cores,
-/// then the efficiency cores the alternate cycle fills. The key names move with
-/// the chip generation - `Tp` on the M1, M2 and M4, `Tf` and `Te` on the M3 - and
-/// a key this machine does not have is skipped without a read, so every
-/// generation's set is listed. A bank needs three readings because a half with
-/// fewer live sensors is a scan mid-cycle, not a reading.
-static const char* const kx_cpu_bank_a[] = {
-    // M1, M2 and M4 performance cores.
-    "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0f", "Tp0H", "Tp0L",
-    "Tp0P", "Tp0X", "Tp0b", "Tp0j",
-    // M3 performance cores.
-    "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D", "Tf0E",
-    "Tf44", "Tf49", "Tf4A", "Tf4B", "Tf4D", "Tf4E",
-};
-static const char* const kx_cpu_bank_b[] = {
-    // M4's alternate scan half.
-    "Tp1t", "Tp2D", "Tp2X",
-    // M2 efficiency cores.
-    "Tp1h", "Tp1p", "Tp1l",
-    // M3 and M4 efficiency cores.
-    "Te05", "Te09", "Te0H", "Te0L", "Te0P", "Te0S",
-};
-
-/// The GPU's own sensors, again one set per generation: `Tg` on the M1, M2 and
-/// M4, `Tf` on the M3. Two live sensors are enough to read a die - the pairs
-/// differ - which is what lets a chip that reports only a diode and a proximity
-/// sensor through.
-static const char* const kx_gpu_keys[] = {
-    "Tg05", "Tg0D", "Tg0L", "Tg0P", "Tg0T", "Tg0U", "Tg0X", "Tg0Y",
-    "Tg0b", "Tg0d", "Tg0e", "Tg0f", "Tg0g", "Tg0j", "Tg0k", "Tg0v",
-    "Tg0y", "Tg0z", "Tg1U", "Tg1V", "Tg1Y", "Tg1b", "Tg1c", "Tg1g",
-    "Tg4b",
-    // M3 GPU sensors.
-    "Tf14", "Tf18", "Tf19", "Tf1A", "Tf24", "Tf28", "Tf29", "Tf2A",
-};
-
-bool kx_temperatures(double* cpu_celsius, double* gpu_celsius) {
-  static double last_cpu = 0.0;
-  static double last_gpu = 0.0;
-  static bool have_cpu = false;
-  static bool have_gpu = false;
-
-  *cpu_celsius = NAN;
-  *gpu_celsius = NAN;
-  if (!kx_smc_open()) return false;
-
-  // A bank that came back as a placeholder this second is not a reading: the last
-  // real one is kept rather than letting the bar's number drop to a constant.
-  double cpu = 0.0;
-  double candidate = 0.0;
-  bool fresh = false;
-  if (kx_smc_bank(kx_cpu_bank_a, sizeof(kx_cpu_bank_a) / sizeof(kx_cpu_bank_a[0]),
-                  3, &cpu)) {
-    fresh = true;
-  }
-  if (kx_smc_bank(kx_cpu_bank_b, sizeof(kx_cpu_bank_b) / sizeof(kx_cpu_bank_b[0]),
-                  3, &candidate)) {
-    if (!fresh || candidate > cpu) cpu = candidate;
-    fresh = true;
-  }
-  if (fresh) {
-    last_cpu = cpu;
-    have_cpu = true;
-  }
-
-  double gpu = 0.0;
-  if (kx_smc_bank(kx_gpu_keys, sizeof(kx_gpu_keys) / sizeof(kx_gpu_keys[0]), 2,
-                  &gpu)) {
-    last_gpu = gpu;
-    have_gpu = true;
-  }
-
-  // One die answering is a reading: the other is written as NaN so the bar can
-  // leave its temperature out instead of losing both, which is what a chip whose
-  // family of keys this does not know used to cost.
-  *cpu_celsius = have_cpu ? last_cpu : NAN;
-  *gpu_celsius = have_gpu ? last_gpu : NAN;
-  return have_cpu || have_gpu;
-}
-
-/// The tap's ring: the IOProc thread appends mono samples of the machine's output
-/// audio, the receive loop takes the newest window out of it. A power of two, so
-/// the wrap is a mask; 16384 samples is a third of a second at 48 kHz, far more
-/// than the 1024-sample window a frame is drawn from, which is what makes a
-/// window whole even when the reader arrives mid-buffer.
-#define KX_AUDIO_RING (1u << 14)
-
-static float kx_audio_ring[KX_AUDIO_RING];
-/// Samples written so far, advanced by the IOProc thread alone; the release
-/// store is what makes the samples before it visible to whoever reads the count.
-static _Atomic uint64_t kx_audio_head;
-/// Where the tap got to, and what `kx_audio_status()` reports; written only by
-/// the thread that builds it.
-static _Atomic uint8_t kx_audio_state = KX_AUDIO_OFF;
-/// The rate the tap delivers at, 0 while it is not running.
-static _Atomic double kx_audio_rate_hz;
-static AudioObjectID kx_audio_tap = kAudioObjectUnknown;
-static AudioObjectID kx_audio_device = kAudioObjectUnknown;
-static AudioDeviceIOProcID kx_audio_proc = NULL;
-
-/// A stream's format lives on the tap's own object until its aggregate device
-/// exists, and on that device afterwards.
-static const AudioObjectPropertyAddress kx_audio_tap_format = {
-    kAudioTapPropertyFormat,
-    kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyElementMain,
-};
-static const AudioObjectPropertyAddress kx_audio_device_format = {
-    kAudioDevicePropertyStreamFormat,
-    kAudioObjectPropertyScopeInput,
-    kAudioObjectPropertyElementMain,
-};
-
-/// Read a stream's format. False when it cannot be read, or is not the linear
-/// PCM float the spectrum's arithmetic is written for: a machine that hands back
-/// anything else gets a flat graph rather than a graph of whatever those bytes
-/// mean as floats.
-static bool kx_audio_read_format(AudioObjectID object, AudioObjectPropertyAddress address,
-                                 AudioStreamBasicDescription* format) {
-  UInt32 size = sizeof(*format);
-  if (AudioObjectGetPropertyData(object, &address, 0, NULL, &size, format) != noErr) return false;
-
-  const bool floating = (format->mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
-                        (format->mFormatFlags & kAudioFormatFlagIsPacked) != 0 &&
-                        format->mBitsPerChannel == 32;
-  return floating && format->mSampleRate > 0;
-}
-
-/// The format the tapped stream is delivering now, whichever object records it.
-static bool kx_audio_stream_format(AudioStreamBasicDescription* format) {
-  if (kx_audio_device != kAudioObjectUnknown &&
-      kx_audio_read_format(kx_audio_device, kx_audio_device_format, format)) {
-    return true;
-  }
-  return kx_audio_read_format(kx_audio_tap, kx_audio_tap_format, format);
-}
-
-/// The machine's output device can change under a running tap - a headset is
-/// plugged in and 48 kHz becomes 44.1 - and the spectrum's bands are placed in
-/// Hz, so the rate is followed rather than remembered from the start.
-static OSStatus kx_audio_format_changed(AudioObjectID object, UInt32 count,
-                                        const AudioObjectPropertyAddress addresses[],
-                                        void* context) {
-  (void)count;
-  (void)addresses;
-  (void)context;
-
-  AudioStreamBasicDescription format;
-  const bool reads = kx_audio_stream_format(&format);
-  atomic_store(&kx_audio_rate_hz, reads ? format.mSampleRate : 0.0);
-  return noErr;
-}
-
-/// The tap's callback, on the HAL's realtime thread: no allocation, no lock, no
-/// wait. The stream is mixed to mono and appended, and nothing else happens here.
-static OSStatus kx_audio_io(AudioObjectID device, const AudioTimeStamp* now,
-                            const AudioBufferList* input, const AudioTimeStamp* input_time,
-                            AudioBufferList* output, const AudioTimeStamp* output_time,
-                            void* context) {
-  (void)device;
-  (void)now;
-  (void)input_time;
-  (void)output;
-  (void)output_time;
-  (void)context;
-  if (!input) return noErr;
-
-  // A tap is a stereo stream, which the HAL hands over either interleaved in one
-  // buffer or one channel per buffer; the mean of every channel covers both
-  // without this having to ask which it is.
-  for (UInt32 b = 0; b < input->mNumberBuffers; b++) {
-    const AudioBuffer buffer = input->mBuffers[b];
-    const float* frames = buffer.mData;
-    const uint32_t channels = buffer.mNumberChannels;
-    if (!frames || channels == 0) continue;
-
-    const size_t count = buffer.mDataByteSize / (sizeof(float) * channels);
-    for (size_t f = 0; f < count; f++) {
-      float mono = 0.0f;
-      for (uint32_t c = 0; c < channels; c++) mono += frames[f * channels + c];
-
-      const uint64_t head = atomic_load_explicit(&kx_audio_head, memory_order_relaxed);
-      kx_audio_ring[head & (KX_AUDIO_RING - 1)] = mono / (float)channels;
-      atomic_store_explicit(&kx_audio_head, head + 1, memory_order_release);
-    }
-  }
-  return noErr;
-}
-
-/// Tear down whatever a previous attempt built, so that a failure leaves nothing
-/// half-made behind for the next one. Destroying the device takes its property
-/// listener with it.
-static void kx_audio_teardown(void) {
-  if (kx_audio_device != kAudioObjectUnknown) {
-    if (kx_audio_proc) {
-      AudioDeviceStop(kx_audio_device, kx_audio_proc);
-      AudioDeviceDestroyIOProcID(kx_audio_device, kx_audio_proc);
-      kx_audio_proc = NULL;
-    }
-    AudioHardwareDestroyAggregateDevice(kx_audio_device);
-    kx_audio_device = kAudioObjectUnknown;
-  }
-  if (kx_audio_tap != kAudioObjectUnknown) {
-    AudioHardwareDestroyProcessTap(kx_audio_tap);
-    kx_audio_tap = kAudioObjectUnknown;
-  }
-  atomic_store(&kx_audio_rate_hz, 0.0);
-}
-
-/// Build the tap and put it to work. It is an aggregate device with the tap as
-/// its only stream: a global tap is not a device by itself, and the HAL delivers
-/// a tap's samples to the client that runs an IOProc on the device carrying it.
-static bool kx_audio_build(void) {
-  // Every process's output, mixed to stereo, minus none: what the machine is
-  // playing. Private, so no other application is offered it, and unmuted, so the
-  // audio keeps coming out of the speakers while the bar reads it.
-  CATapDescription* description =
-      [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
-  description.name = @"kxdesk spectrum";
-  description.UUID = [NSUUID UUID];
-  description.privateTap = YES;
-  description.muteBehavior = CATapUnmuted;
-
-  if (AudioHardwareCreateProcessTap(description, &kx_audio_tap) != noErr) return false;
-
-  NSDictionary* aggregate = @{
-    @kAudioAggregateDeviceNameKey : @"kxdesk spectrum",
-    @kAudioAggregateDeviceUIDKey : description.UUID.UUIDString,
-    @kAudioAggregateDeviceIsPrivateKey : @YES,
-    @kAudioAggregateDeviceIsStackedKey : @NO,
-    @kAudioAggregateDeviceTapAutoStartKey : @YES,
-    @kAudioAggregateDeviceSubDeviceListKey : @[],
-    @kAudioAggregateDeviceTapListKey : @[ @{
-      @kAudioSubTapUIDKey : description.UUID.UUIDString,
-      @kAudioSubTapDriftCompensationKey : @YES,
-    } ],
-  };
-  if (AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)aggregate,
-                                         &kx_audio_device) != noErr) {
-    return false;
-  }
-
-  AudioStreamBasicDescription format;
-  if (!kx_audio_stream_format(&format)) return false;
-  atomic_store(&kx_audio_rate_hz, format.mSampleRate);
-
-  if (AudioDeviceCreateIOProcID(kx_audio_device, kx_audio_io, NULL, &kx_audio_proc) != noErr) {
-    return false;
-  }
-  if (AudioDeviceStart(kx_audio_device, kx_audio_proc) != noErr) return false;
-
-  AudioObjectAddPropertyListener(kx_audio_device, &kx_audio_device_format,
-                                 kx_audio_format_changed, NULL);
-  return true;
-}
-
-bool kx_audio_start(void) {
-  if (atomic_load(&kx_audio_state) == KX_AUDIO_RUNNING) return true;
-
-  // Says where an attempt got to, which is what lets the caller wait for the
-  // permission prompt this may put up instead of asking again and again.
-  atomic_store(&kx_audio_state, KX_AUDIO_STARTING);
-  kx_audio_teardown();
-  atomic_store(&kx_audio_head, 0);
-
-  /* The objects the tap is built from are released when this returns, and the
-   * caller is a worker thread of the daemon's, which has no pool of its own to
-   * drain them. */
-  @autoreleasepool {
-    if (kx_audio_build()) {
-      atomic_store(&kx_audio_state, KX_AUDIO_RUNNING);
-      return true;
-    }
-  }
-
-  kx_audio_teardown();
-  atomic_store(&kx_audio_state, KX_AUDIO_FAILED);
-  return false;
-}
-
-uint8_t kx_audio_status(void) {
-  return atomic_load(&kx_audio_state);
-}
-
-double kx_audio_rate(void) {
-  return atomic_load(&kx_audio_rate_hz);
-}
-
-bool kx_audio_window(float* out, size_t count) {
-  if (atomic_load(&kx_audio_state) != KX_AUDIO_RUNNING) return false;
-
-  const uint64_t head = atomic_load_explicit(&kx_audio_head, memory_order_acquire);
-  const size_t available = head < count ? (size_t)head : count;
-  // Whatever the tap has not delivered yet is silence, so the frames before it
-  // has started are a flat line rather than a jump.
-  memset(out, 0, (count - available) * sizeof(float));
-  for (size_t i = 0; i < available; i++) {
-    out[count - available + i] = kx_audio_ring[(head - available + i) & (KX_AUDIO_RING - 1)];
-  }
-  return true;
-}
-
-/// Interface families whose bytes are not the user's traffic, by name prefix:
-/// macOS gives an `awdl0` and an `en0` the same flags, so only the name tells them
-/// apart. The tunnels (`utun`, `gif`, `stf`, `ipsec`) run over a link that is
-/// counted itself; the radio's own (`awdl`, `llw`, `ap`) carry AirDrop beside the
-/// same radio's `en0`, and `awdl0` reports transfers that never left the machine;
-/// the bridges (`bridge`, `vmenet`) count their member ports a second time; and
-/// `anpi`, `anri` and `nan` are interfaces the system keeps for itself.
-static const char* const kx_virtual_links[] = {
-    "awdl", "llw", "ap", "utun", "gif", "stf", "ipsec", "tun", "tap",
-    "bridge", "vmenet", "anpi", "anri", "nan", NULL,
-};
-
-static bool kx_virtual_link(const char* name) {
-  for (size_t i = 0; kx_virtual_links[i]; i++) {
-    if (strncmp(name, kx_virtual_links[i], strlen(kx_virtual_links[i])) == 0) return true;
-  }
-  return false;
-}
-
-bool kx_net_bytes(uint64_t* received, uint64_t* sent) {
-  // The 64-bit form of the interface list: the counters in the 32-bit `if_data`
-  // would wrap after 4 GB, which a fast link reaches in seconds.
-  int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
-
-  // A few kilobytes on a machine with a few dozen interfaces, and read once a
-  // second on the loop that also drives the bar, so it lives here rather than
-  // being allocated per reading. A list that ever outgrows it fails the call,
-  // and the tick after is asked again. Aligned for the message header the list
-  // is walked as.
-  static _Alignas(struct if_msghdr) char list[64 * 1024];
-  size_t length = sizeof(list);
-  if (sysctl(mib, 6, list, &length, NULL, 0) != 0) return false;
-
-  uint64_t in = 0;
-  uint64_t out = 0;
-  for (size_t offset = 0; offset + sizeof(struct if_msghdr) <= length;) {
-    struct if_msghdr* header = (struct if_msghdr*)(void*)(list + offset);
-    if (header->ifm_msglen == 0) break;
-
-    if (header->ifm_type == RTM_IFINFO2) {
-      struct if_msghdr2* link = (struct if_msghdr2*)(void*)header;
-      char name[IFNAMSIZ];
-      if ((link->ifm_flags & IFF_UP) != 0 && (link->ifm_flags & IFF_LOOPBACK) == 0 &&
-          if_indextoname(link->ifm_index, name) != NULL && !kx_virtual_link(name)) {
-        in += link->ifm_data.ifi_ibytes;
-        out += link->ifm_data.ifi_obytes;
-      }
-    }
-
-    offset += header->ifm_msglen;
-  }
-
-  *received = in;
-  *sent = out;
-  return true;
-}
-
-uint8_t kx_net_link(void) {
-  // The system's own answer to "what is the internet on": the primary
-  // interface, from the store the network stack keeps its state in - the record
-  // `scutil` prints. It is absent when nothing is connected, which is the whole
-  // of the disconnected case.
-  SCDynamicStoreRef store = SCDynamicStoreCreate(kCFAllocatorDefault, CFSTR("kxdesk"), NULL, NULL);
-  if (!store) return KX_NET_LINK_DISCONNECTED;
-
-  CFDictionaryRef global = SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/IPv4"));
-  CFRelease(store);
-  if (!global) return KX_NET_LINK_DISCONNECTED;
-
-  char name[IFNAMSIZ] = {0};
-  CFStringRef primary = CFDictionaryGetValue(global, CFSTR("PrimaryInterface"));
-  const bool named = primary != NULL &&
-                     CFStringGetCString(primary, name, sizeof(name), kCFStringEncodingUTF8);
-  CFRelease(global);
-  if (!named || name[0] == '\0') return KX_NET_LINK_DISCONNECTED;
-
-  // Wi-Fi from anything else is the media the kernel reports for that
-  // interface, and not its name: `en0` is the Wi-Fi on a laptop and the wire on
-  // a desktop, and which one a machine has is nothing a lookup table here could
-  // know. An interface that reports no media at all - a tunnel, say - is not
-  // Wi-Fi, and the link it runs over is what the store named anyway.
-  struct ifmediareq media;
-  memset(&media, 0, sizeof(media));
-  snprintf(media.ifm_name, sizeof(media.ifm_name), "%s", name);
-
-  const int probe = socket(AF_INET, SOCK_DGRAM, 0);
-  if (probe < 0) return KX_NET_LINK_WIRED;
-  // `ifm_active` is what the interface is running as right now, where
-  // `ifm_current` is what it is configured for - and the network type is the
-  // high bits of it, `IFM_TYPE`, not the sub-type `IFM_TMASK` masks off.
-  const bool wireless = ioctl(probe, SIOCGIFMEDIA, &media) == 0 &&
-                        IFM_TYPE(media.ifm_active) == IFM_IEEE80211;
-  close(probe);
-
-  return wireless ? KX_NET_LINK_WIFI : KX_NET_LINK_WIRED;
-}
-
-bool kx_dark_mode(void) {
-  // The appearance as the system records it, rather than through `System
-  // Events`: an Apple Event to another application needs Automation (and, for
-  // System Events, Accessibility) permission, and macOS asks again for every
-  // new binary - so a tool that upgraded itself would have to be approved
-  // again after each upgrade. Reading the preference needs nothing.
-  CFStringRef style = CFPreferencesCopyValue(CFSTR("AppleInterfaceStyle"),
-                                             kCFPreferencesAnyApplication,
-                                             kCFPreferencesCurrentUser,
-                                             kCFPreferencesAnyHost);
-  if (!style) return false;  // unset is Light
-  bool dark = CFStringCompare(style, CFSTR("Dark"), 0) == kCFCompareEqualTo;
-  CFRelease(style);
-  return dark;
-}
-
-bool kx_open_url(const char* url) {
-  NSString* text = [NSString stringWithUTF8String:url];
-  if (!text) return false;
-
-  NSURL* target = [NSURL URLWithString:text];
-  if (!target) return false;
-
-  return [[NSWorkspace sharedWorkspace] openURL:target];
 }
 
 bool kx_browser_open(void) {
@@ -1867,26 +1032,6 @@ bool kx_clipboard_set(const char* text) {
   }
 }
 
-bool kx_display_name(uint32_t display_id, char* out, size_t cap) {
-  @autoreleasepool {
-    for (NSScreen* screen in [NSScreen screens]) {
-      NSNumber* number = screen.deviceDescription[@"NSScreenNumber"];
-      if (number.unsignedIntValue != display_id) continue;
-
-      /* `localizedName` is what kitty prints and what a panel's `output_name`
-       * takes, the system's own disambiguation of two displays sharing a name
-       * included: a second BenQ is "BenQ PD2730S (2)" here as it is there. */
-      const char* name = screen.localizedName.UTF8String;
-      if (!name) return false;
-      const size_t length = strlen(name);
-      if (length + 1 > cap) return false;
-      memcpy(out, name, length + 1);
-      return true;
-    }
-    return false;
-  }
-}
-
 bool kx_display_name_at(size_t index, char* out, size_t cap) {
   @autoreleasepool {
     NSArray<NSScreen*>* screens = [NSScreen screens];
@@ -1898,6 +1043,20 @@ bool kx_display_name_at(size_t index, char* out, size_t cap) {
     if (length + 1 > cap) return false;
     memcpy(out, name, length + 1);
     return true;
+  }
+}
+
+bool kx_display_id_by_name(const char* name, uint32_t* out) {
+  if (!name || !out) return false;
+  @autoreleasepool {
+    for (NSScreen* screen in [NSScreen screens]) {
+      const char* candidate = screen.localizedName.UTF8String;
+      if (!candidate || strcmp(candidate, name) != 0) continue;
+      NSNumber* number = screen.deviceDescription[@"NSScreenNumber"];
+      *out = number.unsignedIntValue;
+      return true;
+    }
+    return false;
   }
 }
 
@@ -2553,86 +1712,4 @@ bool kx_guide_run(const char* bundle_path, const char* instruction, const char* 
     g_guide_script = nil;
     return g_guide_closed_by_grant;
   }
-}
-
-/* The one file watcher: a directory stream with file-level events, filtered to
- * the path asked for. Globals rather than a handle because the stream lives for
- * the process - there is no shutdown path that would stop it cleanly. */
-static void (*g_file_event_handler)(void) = NULL;
-static char* g_file_event_target = NULL;
-static FSEventStreamRef g_file_event_stream = NULL;
-static dispatch_queue_t g_file_event_queue = NULL;
-
-static void kx_file_event_callback(ConstFSEventStreamRef stream, void* info, size_t count,
-                                   void* event_paths, const FSEventStreamEventFlags flags[],
-                                   const FSEventStreamEventId ids[]) {
-  (void)stream;
-  (void)info;
-  (void)flags;
-  (void)ids;
-  if (g_file_event_handler == NULL || g_file_event_target == NULL || event_paths == NULL) return;
-
-  char** paths = event_paths;
-  for (size_t i = 0; i < count; ++i) {
-    if (paths[i] != NULL && strcmp(paths[i], g_file_event_target) == 0) {
-      g_file_event_handler();
-      return;
-    }
-  }
-}
-
-bool kx_watch_file(const char* path, void (*handler)(void)) {
-  if (path == NULL || path[0] == '\0' || handler == NULL) return false;
-  if (g_file_event_stream != NULL) return true;
-  if (access(path, F_OK) != 0) return false;
-
-  char* target = strdup(path);
-  char* directory = strdup(path);
-  CFArrayRef directories = NULL;
-  if (target == NULL || directory == NULL) goto fail;
-
-  char* slash = strrchr(directory, '/');
-  if (slash == NULL || slash == directory) goto fail;
-  *slash = '\0';
-  if (access(directory, F_OK) != 0) goto fail;
-
-  CFStringRef directory_string =
-      CFStringCreateWithCString(kCFAllocatorDefault, directory, kCFStringEncodingUTF8);
-  if (directory_string == NULL) goto fail;
-  directories = CFArrayCreate(kCFAllocatorDefault, (const void**)&directory_string, 1,
-                              &kCFTypeArrayCallBacks);
-  CFRelease(directory_string);
-  if (directories == NULL) goto fail;
-
-  FSEventStreamContext context = {0, NULL, NULL, NULL, NULL};
-  g_file_event_stream = FSEventStreamCreate(
-      kCFAllocatorDefault, kx_file_event_callback, &context, directories,
-      kFSEventStreamEventIdSinceNow, 0.1,
-      kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
-  CFRelease(directories);
-  directories = NULL;
-  if (g_file_event_stream == NULL) goto fail;
-
-  g_file_event_queue =
-      dispatch_queue_create("org.kdressler.kxdesk.hex-settings", DISPATCH_QUEUE_SERIAL);
-  if (g_file_event_queue == NULL) goto fail;
-  FSEventStreamSetDispatchQueue(g_file_event_stream, g_file_event_queue);
-  if (!FSEventStreamStart(g_file_event_stream)) goto fail;
-
-  g_file_event_target = target;
-  g_file_event_handler = handler;
-  free(directory);
-  return true;
-
-fail:
-  if (directories != NULL) CFRelease(directories);
-  if (g_file_event_stream != NULL) {
-    FSEventStreamRelease(g_file_event_stream);
-    g_file_event_stream = NULL;
-  }
-  free(target);
-  free(directory);
-  g_file_event_target = NULL;
-  g_file_event_handler = NULL;
-  return false;
 }

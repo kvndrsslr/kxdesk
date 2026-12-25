@@ -5,23 +5,17 @@
 //! one is off-limits.
 //!
 //! Client-run, not daemon-run: `op`'s unlock is the desktop app's to grant in the
-//! session that asked, and the bar item's `click_script` runs this same command.
+//! session that asked.
 //!
 //! A machine that must not have the mode at all - a compliance one - says so once
-//! in the store (`disabled_key`): every verb then refuses and the bar declares no
-//! item.
+//! in the store (`disabled_key`): every verb then refuses.
 
 const std = @import("std");
 
-const Context = @import("context.zig").Context;
 const exec = @import("exec.zig");
 const log = @import("log.zig");
 const platform = @import("platform.zig");
-const Props = @import("props.zig").Props;
-const sb = @import("sb.zig");
 const state = @import("store.zig");
-const style = @import("style.zig");
-const theme = @import("theme.zig");
 
 /// The 1Password account whose keys are served, and the only one this touches.
 const account = "my.1password.com";
@@ -30,18 +24,8 @@ const account = "my.1password.com";
 /// on `exit`.
 const caffeinate_label = "local.caffeinate.ac";
 
-/// The bar item that says whether this machine is serving; its click runs this
-/// command, and `restore` puts it back after a bar reload from the cookie.
-pub const bar_item = "server";
-
-/// That item as a `--remove` pattern, in the form `retired_items` uses. An item
-/// outlives the configuration that made it, so a bar the store forbids to serve
-/// has to take off the one an earlier configuration added; see `bar.zig`.
-pub const bar_item_pattern = "/^server$/";
-
 /// The store key that takes the mode off this machine wholesale, for a machine
-/// that must not serve at all: with it set, every verb refuses and the bar
-/// declares no item. See `disabled`.
+/// that must not serve at all: with it set, every verb refuses. See `disabled`.
 pub const disabled_key = "server-mode.disabled";
 
 /// Names another state directory. A probe uses it to run against a throwaway
@@ -97,11 +81,10 @@ const caffeinate_plist =
 ;
 
 /// `kxdesk server-mode [enter|exit|toggle|status|refresh]`, `status` by default:
-/// with no verb the command says what the mode is doing, as `pomodoro` answers.
+/// with no verb the command says what the mode is doing.
 ///
 /// Called by the client, so the arena and the io are the client's own and are
-/// handed in. `toggle` is what the bar item's click asks for, and every verb that
-/// changes the mode shows it on that item while it runs; see `transition`.
+/// handed in.
 pub fn serverMode(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) anyerror![]const u8 {
     const verb = if (args.len > 0) args[0] else "status";
     if (args.len > 1) return error.UnknownArgument;
@@ -129,12 +112,7 @@ pub fn serverMode(arena: std.mem.Allocator, io: std.Io, args: []const []const u8
     if (std.mem.eql(u8, verb, "exit")) return transition(arena, io, paths, .leave);
     if (std.mem.eql(u8, verb, "refresh")) return transition(arena, io, paths, .refresh);
     if (std.mem.eql(u8, verb, "toggle")) return transition(arena, io, paths, .toggle);
-    if (std.mem.eql(u8, verb, "status")) {
-        // Answering with the state is also what puts the item right after the
-        // mode was changed from a shell, which no daemon saw happen.
-        show(arena, modeOf(io, paths));
-        return report(arena, io, paths);
-    }
+    if (std.mem.eql(u8, verb, "status")) return report(arena, io, paths);
     return error.UnknownArgument;
 }
 
@@ -161,17 +139,10 @@ fn readsDisabled(text: []const u8) bool {
     return true;
 }
 
-/// A change to the mode that the bar is told about, from the first `op` round
-/// trip to the last `launchctl` one.
+/// The kind of change a `server-mode` verb asks for.
 const Transition = enum { enter, leave, refresh, toggle };
 
-/// Run one of them, with the item saying a change is in flight: an `enter` makes
-/// a dozen `op` calls and asks 1Password for an unlock, so without it the bar
-/// would look as if the click had done nothing until it was over.
-///
-/// The item is put back the way the mode *ended up*, whether the command
-/// succeeded or failed: the cookie on disk is the truth `modeOf` reads, so a
-/// failed `enter` shows the mode as off and a failed `exit` as on.
+/// Run one of them, serialized on the mode's lock.
 fn transition(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -186,9 +157,6 @@ fn transition(
     try makeDir(io, paths.dir, directory_mode);
     const held = try lock(io, paths);
     defer held.close(io);
-
-    show(arena, .working);
-    defer show(arena, modeOf(io, paths));
 
     return switch (change) {
         .enter => enter(arena, io, paths),
@@ -206,41 +174,7 @@ fn transition(
     };
 }
 
-/// What the item shows: the mode is off, it is on, or a change is running.
-const Indicator = enum { inactive, active, working };
-
-/// The mode as the cookie has it.
-fn modeOf(io: std.Io, paths: Paths) Indicator {
-    return if (exists(io, paths.cookie)) .active else .inactive;
-}
-
-/// The item's `click_script`: the shell line SketchyBar runs when the `server`
-/// item is clicked, each path quoted, running this binary's `server-mode toggle`
-/// with the click's output kept in a log beside the state directory.
-///
-/// Entering the mode this way fails - the click runs as a child of the bar, and
-/// 1Password will not answer a third-party child - while leaving it asks
-/// 1Password nothing and works. Composed here rather than in `bar.zig` so that
-/// the state directory, the log and this binary's path are known in one place;
-/// `storage` is the caller's because the bar's configuration is built from fixed
-/// buffers and has no allocator to hand out.
-pub fn clickScript(io: std.Io, storage: []u8) ![]const u8 {
-    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const length = try std.process.executablePath(io, &exe_buffer);
-    const exe = exe_buffer[0..length];
-
-    var directory_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try stateDirectory(&directory_buffer);
-
-    return std.fmt.bufPrint(
-        storage,
-        "mkdir -p \"{s}\" && exec \"{s}\" server-mode toggle 2>>\"{s}/last-click.log\"",
-        .{ dir, exe, dir },
-    );
-}
-
-/// The state directory, in the caller's storage: the one path the click script
-/// needs, for callers that have no arena of their own.
+/// The state directory, in the caller's storage, for callers without an arena.
 fn stateDirectory(storage: []u8) ![]const u8 {
     var environment: [std.fs.max_path_bytes]u8 = undefined;
     if (platform.kx_env(state_override, &environment, environment.len)) {
@@ -265,51 +199,6 @@ fn lock(io: std.Io, paths: Paths) !std.Io.File {
     errdefer file.close(io);
     if (!try file.tryLock(io, .exclusive)) return error.ServerModeBusy;
     return file;
-}
-
-/// Put the mode's state on the bar, in a connection of this command's own - see
-/// the module comment for why this runs here and not in the daemon.
-///
-/// Best effort: a command whose work succeeded must not fail because there was
-/// no bar to tell about it.
-fn show(arena: std.mem.Allocator, indicator: Indicator) void {
-    var client = sb.Client.init(arena, sb.sketchybar_service);
-    defer client.deinit();
-    client.connect() catch return;
-    setIndicator(&client, indicator) catch {};
-}
-
-/// The two properties the item is: its glyph, and the colour that says the
-/// state. One `--set` for both, so the bar redraws once.
-fn setIndicator(client: *sb.Client, indicator: Indicator) !void {
-    const glyph: []const u8 = if (indicator == .working) theme.glyph.loading else theme.glyph.server;
-    const color: theme.Color = switch (indicator) {
-        .working => theme.yellow,
-        .active => theme.green,
-        .inactive => style.dim,
-    };
-
-    var props: Props = .{};
-    const argb = try props.argb(color);
-    try props.write(.{ .icon = .{ .value = glyph, .color = argb } });
-    try client.set(bar_item, props.slice());
-    try client.commit();
-}
-
-/// Put the item back the way the mode is. Called wherever the bar configuration
-/// is applied, because a freshly built bar declares the item switched off and
-/// nothing else there can know what the mode was: the daemon did not run the
-/// command that changed it.
-pub fn restore(context: *Context) void {
-    // A machine the store forbids to serve has no item to put back: the bar it
-    // is applied to just left that item off.
-    if (disabled(context.io, context.store)) return;
-
-    const paths = Paths.derive(context.arena) catch return;
-    // The `apply` this runs from has already connected, but a bar that went away
-    // between the two is not worth failing over.
-    context.bar.connect() catch return;
-    setIndicator(context.bar, modeOf(context.io, paths)) catch {};
 }
 
 /// Everything server mode keeps, under one directory: the materialized keys, the
@@ -478,12 +367,11 @@ fn sshKeyItems(arena: std.mem.Allocator, io: std.Io, op: []const u8) ![]const It
     }
 
     const listing = try output(arena, io, &.{ op, "item", "list", "--account", account, "--format=json" }, null) orelse {
-        // Said rather than returned silently: this is the failure a click
-        // produces, and its cause is not the mode's but the process's - a child
-        // of the bar, or of the daemon, is refused 1Password's app however well
-        // the CLI is set up, while a shell is answered.
+        // Said rather than returned silently: its cause is not the mode's but
+        // the process's - a child of the daemon is refused 1Password's app
+        // however well the CLI is set up, while a shell is answered.
         log.warn(
-            "`op item list` answered nothing: either the CLI is not signed in, or this process is not one 1Password answers - a shell is, the bar and the daemon are not",
+            "`op item list` answered nothing: either the CLI is not signed in, or this process is not one 1Password answers - a shell is, the daemon is not",
             .{},
         );
         return error.OnePasswordUnavailable;
@@ -723,9 +611,9 @@ fn identityCount(arena: std.mem.Allocator, io: std.Io, ssh_add: []const u8, sock
     return count;
 }
 
-/// The environment this client inherited from whatever started it - a shell, or
-/// the bar's click script - plus `SSH_AUTH_SOCK`, which is where `ssh-add` reads
-/// the socket from: an inherited environment names no agent of its own.
+/// The environment this client inherited from whatever started it, plus
+/// `SSH_AUTH_SOCK`, which is where `ssh-add` reads the socket from: an
+/// inherited environment names no agent of its own.
 fn environmentWith(arena: std.mem.Allocator, socket: []const u8) !std.process.Environ.Map {
     var environment = std.process.Environ.Map.init(arena);
 

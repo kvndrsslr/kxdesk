@@ -2,28 +2,20 @@
 //!
 //! Every command is a function over `Context` returning the payload its caller
 //! gets. Commands run as worker tasks rather than on the receive loop, so one
-//! that spawns yabai a dozen times does not hold up the bar's item updates.
+//! that walks windows over OmniWM IPC does not hold up other commands.
 //! `cli.zig` draws the help, the completions and the validation checks from this
 //! table, so none of them can drift from what the daemon dispatches on.
 
 const std = @import("std");
 
-const bar_config = @import("bar.zig");
 const Context = @import("context.zig").Context;
-const control = @import("control.zig");
 const exec = @import("exec.zig");
 const grabber = @import("grabber.zig");
-const items_usage = @import("items_usage.zig");
-const items_yabai = @import("items_yabai.zig");
 const hotkey = @import("hotkey.zig");
 const kitty = @import("kitty.zig");
 const log = @import("log.zig");
-const mode_indicator = @import("mode_indicator.zig");
+const omniwm_ops = @import("omniwm_ops.zig");
 const platform = @import("platform.zig");
-const pomodoro = @import("pomodoro.zig");
-const server_mode = @import("server_mode.zig");
-const yabai_ops = @import("yabai_ops.zig");
-const zen = @import("zen.zig");
 
 /// One command: the name a client spells, what may follow it, and the function
 /// that runs it - null for the commands this binary answers itself.
@@ -51,8 +43,7 @@ pub const Sub = struct {
     /// The word a client types.
     name: []const u8,
     summary: []const u8,
-    /// The subcommand a bare `<command>` means, so `kxdesk pomodoro` is
-    /// `kxdesk pomodoro status`; at most one per command.
+    /// The subcommand a bare `<command>` means; at most one per command.
     default: bool = false,
     args: []const Arg = &.{},
     flags: []const Flag = &.{},
@@ -69,7 +60,7 @@ pub const Source = enum {
     commands,
     /// Every key in the daemon's state store.
     state_keys,
-    /// Every space label yabai knows.
+    /// Every workspace label OmniWM knows.
     space_labels,
     /// Every quick access terminal configured in kitty.
     terminals,
@@ -93,28 +84,16 @@ pub const Flag = struct {
     summary: []const u8,
 };
 
-/// The mode indicator's indices, as `set_mode_indicator` accepts them: `1`…`N`
-/// select a mode and `-` clears the highlight, over `mode_indicator`'s own table.
-const mode_indices = derive: {
-    var indices: [mode_indicator.mode_count + 1][]const u8 = undefined;
-    for (0..mode_indicator.mode_count) |position| {
-        indices[position] = std.fmt.comptimePrint("{d}", .{position + 1});
-    }
-    indices[mode_indicator.mode_count] = "-";
-    break :derive indices;
-};
-
 // The fixed word lists `wm`'s verbs take, each derived from the enum that parses
 // it so the values offered and the values accepted are the same list. The
 // display numbers are the one exception: their bound is the registry's, not the
 // parser's, which reads any u8.
-const directions = yabai_ops.hyphenTags(yabai_ops.Direction);
-const layouts = yabai_ops.hyphenTags(yabai_ops.Layout);
-const focus_targets = yabai_ops.hyphenTags(yabai_ops.FocusTarget);
-const window_toggles = yabai_ops.hyphenTags(yabai_ops.WindowToggle);
-const applications = yabai_ops.hyphenTags(exec.App);
+const directions = omniwm_ops.hyphenTags(omniwm_ops.Direction);
+const layouts = omniwm_ops.hyphenTags(omniwm_ops.Layout);
+const focus_targets = omniwm_ops.hyphenTags(omniwm_ops.FocusTarget);
+const window_toggles = omniwm_ops.hyphenTags(omniwm_ops.WindowToggle);
+const applications = omniwm_ops.hyphenTags(exec.App);
 const display_indices = [_][]const u8{ "1", "2", "3", "4" };
-const show_desktop_words = [_][]const u8{"show-desktop"};
 const backlight_steps = [_][]const u8{ "up", "down" };
 
 // One argument per word list, shared by the verbs that take it.
@@ -132,7 +111,7 @@ const display_argument = Arg{
 };
 const layout_argument = Arg{
     .name = "<layout>",
-    .summary = "bsp, stack or float",
+    .summary = "bsp, dwindle, niri, stack or float",
     .source = .fixed,
     .values = &layouts,
 };
@@ -155,21 +134,8 @@ const toggle_argument = Arg{
     .source = .fixed,
     .values = &window_toggles,
 };
-// `<state>` rather than `<toggle>`, which the window states already own: the help
-// describes an argument name once, so two different ones must not share a name.
-const show_desktop_argument = Arg{
-    .name = "<state>",
-    .summary = "show-desktop, the one state this verb takes",
-    .source = .fixed,
-    .values = &show_desktop_words,
-};
 
 pub const all = [_]Command{
-    .{
-        .name = "apply",
-        .summary = "apply the bar configuration to a running SketchyBar",
-        .run = apply,
-    },
     .{
         .name = "status",
         .summary = "report what the daemon is doing",
@@ -213,16 +179,6 @@ pub const all = [_]Command{
         .run = guide,
     },
     .{
-        .name = "zen",
-        .summary = "collapse the bar down to the essentials, or restore it",
-        .subcommands = &.{
-            .{ .name = "on", .summary = "collapse the bar to the essentials" },
-            .{ .name = "off", .summary = "restore everything the bar had" },
-            .{ .name = "toggle", .summary = "flip whatever state the bar is in", .default = true },
-        },
-        .run = zenMode,
-    },
-    .{
         .name = "app",
         .summary = "open an application the way the bindings open it",
         .subcommands = &.{
@@ -249,24 +205,11 @@ pub const all = [_]Command{
         .run = backlightCommand,
     },
 
-    // The other thing a shell knows before the item's own clock does: the badge
-    // is re-read on the hour, and this is how an upgrade in a shell catches it up.
-    .{
-        .name = "brew",
-        .summary = "Homebrew's outdated count, on the badge beside the GitHub one",
-        .subcommands = &.{
-            .{
-                .name = "refresh",
-                .summary = "re-read `brew outdated`, which the item does hourly anyway",
-            },
-        },
-    },
-
-    // Every window, space and display verb, and yabai's provisioning: the one
-    // vocabulary a client types and a key binding in `skhdrc` names.
+    // Every window, space and display verb over OmniWM: the one vocabulary a
+    // client types and a key binding in `skhdrc` names.
     .{
         .name = "wm",
-        .summary = "the window, space and display verbs, and yabai's provisioning",
+        .summary = "the window, workspace and display verbs over OmniWM",
         .subcommands = &.{
             .{
                 .name = "cycle-space-windows",
@@ -306,12 +249,12 @@ pub const all = [_]Command{
             },
             .{
                 .name = "apply-settings",
-                .summary = "assert every setting and rule kxdesk manages on yabai, and sweep the retired signals",
+                .summary = "verify OmniWM IPC is reachable",
             },
-            .{ .name = "refresh-rules", .summary = "re-provision the yabai rules" },
+            .{ .name = "refresh-rules", .summary = "re-apply OmniWM's persisted rules to every managed window" },
             .{
-                .name = "external-bar-toggle",
-                .summary = "show the bar and reserve its strip, or hide both",
+                .name = "omniwm-bar-toggle",
+                .summary = "hide or show OmniWM's workspace bar",
             },
             .{
                 .name = "blackout",
@@ -326,20 +269,6 @@ pub const all = [_]Command{
                 .name = "window-warp",
                 .summary = "send the focused window past its neighbour, tree and all",
                 .args = &.{direction_argument},
-            },
-            .{
-                .name = "window-insert",
-                .summary = "insert the focused window beside the one under the mouse",
-                .args = &.{direction_argument},
-            },
-            .{
-                .name = "window-insert-space",
-                .summary = "insert it there and follow it onto that space",
-                .args = &.{direction_argument},
-            },
-            .{
-                .name = "window-insert-stack-space",
-                .summary = "insert it into the stack under the mouse, and follow it",
             },
             .{
                 .name = "window-to-display",
@@ -371,11 +300,6 @@ pub const all = [_]Command{
             },
             .{ .name = "space-balance", .summary = "even out the focused space's tree" },
             .{
-                .name = "space-toggle",
-                .summary = "hide every window of the focused space, leaving the space up",
-                .args = &.{show_desktop_argument},
-            },
-            .{
                 .name = "window-focus",
                 .summary = "focus the previous window, or the next of the same application",
                 .args = &.{focus_argument},
@@ -389,51 +313,9 @@ pub const all = [_]Command{
                 .name = "window-fill-display",
                 .summary = "move and size the focused window to fill its display",
             },
-            .{ .name = "copy-windows", .summary = "put yabai's window list on the clipboard" },
+            .{ .name = "copy-windows", .summary = "put OmniWM's window list on the clipboard" },
         },
-        .run = yabai_ops.wmRun,
-    },
-    .{
-        .name = "set_mode_indicator",
-        .summary = "set the colour the space icons highlight with",
-        .args = &.{
-            .{
-                .name = "<mode>",
-                .summary = "a mode index, or - for no mode",
-                .source = .fixed,
-                .values = &mode_indices,
-            },
-        },
-        .run = mode_indicator.setMode,
-    },
-    .{
-        .name = "pomodoro",
-        .summary = "run the interval timer on the bar",
-        .subcommands = &.{
-            .{
-                .name = "start",
-                .summary = "start the timer",
-                .args = &.{
-                    .{
-                        .name = "[<minutes>]",
-                        .summary = "length of the work interval for this run; keeps the stored one when omitted",
-                    },
-                },
-            },
-            .{ .name = "pause", .summary = "stop the countdown, keeping the phase" },
-            .{ .name = "reset", .summary = "put the timer back to a fresh work interval" },
-            .{ .name = "skip", .summary = "end the current phase and start the next" },
-            .{
-                .name = "set",
-                .summary = "set the interval lengths",
-                .args = &.{
-                    .{ .name = "<work>", .summary = "length of a work interval, in minutes" },
-                    .{ .name = "[<rest>]", .summary = "length of a rest interval, in minutes; unchanged when omitted" },
-                },
-            },
-            .{ .name = "status", .summary = "say what the timer is doing", .default = true },
-        },
-        .run = pomodoroTimer,
+        .run = omniwm_ops.wmRun,
     },
     .{
         .name = "state",
@@ -551,44 +433,6 @@ pub fn find(name: []const u8) ?usize {
     return indexIn(&all, name);
 }
 
-/// The pomodoro timer; every spelling answers with the timer's state, so
-/// `kxdesk pomodoro start` says what it started.
-fn pomodoroTimer(context: *Context, args: []const []const u8) ![]const u8 {
-    const verb = if (args.len > 0) args[0] else "status";
-    const values = if (args.len > 0) args[1..] else args;
-
-    if (std.mem.eql(u8, verb, "start")) {
-        // A length given here is this run's work interval; otherwise the stored
-        // length stands.
-        if (values.len > 0) {
-            const lengths = context.pomodoro.lengths(context.io);
-            const work = try pomodoro.parseMinutes(values[0]);
-            context.pomodoro.setDurations(context.io, work, lengths.rest);
-        }
-        context.pomodoro.start(context.io);
-    } else if (std.mem.eql(u8, verb, "pause")) {
-        context.pomodoro.pause(context.io);
-    } else if (std.mem.eql(u8, verb, "reset")) {
-        context.pomodoro.reset(context.io);
-    } else if (std.mem.eql(u8, verb, "skip")) {
-        context.pomodoro.skip(context.io);
-    } else if (std.mem.eql(u8, verb, "set")) {
-        if (values.len == 0) return error.MissingArgument;
-        const lengths = context.pomodoro.lengths(context.io);
-        const work = try pomodoro.parseMinutes(values[0]);
-        const rest = if (values.len > 1) try pomodoro.parseMinutes(values[1]) else lengths.rest;
-        context.pomodoro.setDurations(context.io, work, rest);
-    } else if (!std.mem.eql(u8, verb, "status")) {
-        return error.UnknownArgument;
-    }
-
-    // The item shows the timer, so a change shows now rather than at the next tick.
-    const bar = if (context.bar_present.load(.monotonic)) context.bar else null;
-    context.pomodoro.render(context.io, bar);
-
-    return context.pomodoro.describe(context.arena, context.io);
-}
-
 /// Durable state, reachable from anything that can talk to this daemon. The value
 /// is text unless a flag says otherwise: a key binding has nowhere to put a type.
 fn stateCommand(context: *Context, args: []const []const u8) ![]const u8 {
@@ -649,53 +493,14 @@ fn stateCommand(context: *Context, args: []const []const u8) ![]const u8 {
     return error.UnknownArgument;
 }
 
-/// Apply the bar configuration. Re-applying points every item's `mach_helper` at
-/// this daemon again, so a SketchyBar that was restarted ends up with the items
-/// this process serves.
-fn apply(context: *Context, _: []const []const u8) ![]const u8 {
-    try context.ensureBar();
-    try bar_config.apply(context.bar, context.io, .{
-        .helper = context.event_service,
-        .store = context.store,
-    });
-    // A freshly built bar knows nothing about the state the last one was in, and
-    // the provider items have just been given placeholder labels.
-    restoreState(context);
-    items_usage.invalidate();
-    return "";
-}
-
-/// Put back the state the bar configuration cannot rebuild: a bar that was
-/// collapsed, the mode the spaces were highlighted in, and whether this machine is
-/// serving. Best effort by design: all of it is cosmetic.
-pub fn restoreState(context: *Context) void {
-    zen.restore(context.bar, context.arena, context.store, context.io) catch |err| {
-        log.warn("cannot restore the bar's collapsed state: {s}", .{@errorName(err)});
-    };
-    mode_indicator.restore(context);
-    // The server item's state lives in the file `enter` wrote rather than in the
-    // store, since the daemon never runs that command; see `server_mode.restore`.
-    server_mode.restore(context);
-
-    // The strips' first paint: with no signal left to run, it is this event that
-    // draws them - on a start and on every `apply`, and it queues on the receive
-    // port until the loop is there to take it.
-    _ = control.postEvent(&.{ "item", items_yabai.item });
-}
-
 /// Report what the daemon is doing, in one line.
 fn status(context: *Context, _: []const []const u8) ![]const u8 {
-    const present = context.bar_present.load(.monotonic);
-    const items = if (present) itemCount(context) catch 0 else 0;
-
     const now = std.Io.Timestamp.now(context.io, .awake);
     const seconds = now.nanoseconds - context.started.nanoseconds;
 
-    return context.arena.print("pid={d} uptime={d} bar={s} items={d} state={s}", .{
+    return context.arena.print("pid={d} uptime={d} state={s}", .{
         std.c.getpid(),
         @divTrunc(seconds, std.time.ns_per_s),
-        if (present) "connected" else "gone",
-        items,
         if (context.store.enabled()) "on" else "off",
     });
 }
@@ -740,34 +545,9 @@ fn backlightCommand(context: *Context, args: []const []const u8) ![]const u8 {
 /// Open one of the applications the bindings open.
 fn appCommand(context: *Context, args: []const []const u8) ![]const u8 {
     if (args.len < 2) return error.MissingArgument;
-    const application = yabai_ops.wordToEnum(exec.App, args[1]) orelse return error.InvalidValue;
+    const application = omniwm_ops.wordToEnum(exec.App, args[1]) orelse return error.InvalidValue;
     try exec.openApp(context.io, context.arena, application);
     return "";
-}
-
-/// Collapse the bar down to the essentials, or restore it. The calendar's click
-/// reaches this too, which is why the mode is optional.
-fn zenMode(context: *Context, args: []const []const u8) ![]const u8 {
-    const mode: zen.Mode = if (args.len > 0) blk: {
-        if (std.mem.eql(u8, args[0], "on")) break :blk .on;
-        if (std.mem.eql(u8, args[0], "off")) break :blk .off;
-        break :blk .toggle;
-    } else .toggle;
-
-    try context.ensureBar();
-    try zen.set(context.bar, context.arena, mode, context.store, context.io);
-    return "";
-}
-
-/// How many items the running SketchyBar has.
-fn itemCount(context: *Context) !usize {
-    const Bar = struct {
-        items: []const []const u8 = &.{},
-    };
-
-    const parsed = context.bar.query(Bar, context.arena, "bar") catch
-        return error.InvalidSketchyBarResponse;
-    return parsed.items.len;
 }
 
 /// Show the panel that answers the grabber's one manual step: the tile to drag
