@@ -1007,10 +1007,12 @@ fn sshKeyItems(arena: std.mem.Allocator, io: std.Io, op: []const u8) ![]const It
         log.warn("1Password sign-in did not finish; using the session op already has", .{});
     }
 
-    const listing = try output(arena, io, &.{ op, "item", "list", "--account", account, "--format=json" }, null) orelse {
-        // Said rather than returned silently: its cause is not the mode's but
-        // the process's - a child of the daemon is refused 1Password's app
-        // however well the CLI is set up, while a shell is answered.
+    const listing = try output(arena, io, &.{
+        op,              "item",   "list",
+        "--account",     account,  "--categories",
+        "SSH Key",       "--tags", key_tag,
+        "--format=json",
+    }, null) orelse {
         log.warn(
             "`op item list` answered nothing: either the CLI is not signed in, or this process is not one 1Password answers - a shell is, the daemon is not",
             .{},
