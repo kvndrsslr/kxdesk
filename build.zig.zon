@@ -3,22 +3,7 @@
     .version = "0.1.24",
     .fingerprint = 0x3e790e4e284bd1f0,
     // kxdesk uses interfaces that only exist in this compiler generation, so this
-    // is the single place the requirement is written down. Zig enforces it
-    // whenever this project is consumed as a dependency; a root-package build is
-    // not checked by Zig itself - an older compiler simply fails with an
-    // unrelated link error.
+    // is the single place the requirement is written down.
     .minimum_zig_version = "0.17.0",
-    .dependencies = .{
-        // The hotkey engine (`src/hotkey.zig`): upstream skhd.zig at one commit,
-        // hash-pinned so a bump is deliberate and upstream movement cannot reach
-        // a build. The tarball carries `build.zig`, `build.zig.zon` and `src/`;
-        // `build.zig` copies that `src/` into the cache and rewrites one of its
-        // files rather than forking (see `engine_delta`), so this is the only
-        // upstream copy in the build.
-        .skhd_zig = .{
-            .url = "https://github.com/jackielii/skhd.zig/archive/f359304ac5c3cffffd7105368bba0cbed21f7041.tar.gz",
-            .hash = "skhd_zig-0.0.0-JtTPFdUsEABJbmggSxJZ0Cf-dZKr-wMj4v9UsgBMMlIc",
-        },
-    },
     .paths = .{""},
 }

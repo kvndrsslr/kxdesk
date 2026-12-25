@@ -10,8 +10,6 @@
 const std = @import("std");
 
 const commands = @import("commands.zig");
-const control = @import("control.zig");
-const kitty = @import("kitty.zig");
 
 const Allocator = std.mem.Allocator;
 const ArrayList = std.ArrayList;
@@ -82,7 +80,7 @@ pub fn overview(arena: Allocator) Allocator.Error![]const u8 {
     var out = ArrayList(u8).empty;
     errdefer out.deinit(arena);
 
-    try out.appendSlice(arena, program ++ " - personal desktop daemon\n\nusage: " ++ program ++ " <command> [arguments...]\n\ncommands:\n");
+    try out.appendSlice(arena, program ++ " - shadow helper and server mode\n\nusage: " ++ program ++ " <command> [arguments...]\n\ncommands:\n");
 
     var width: usize = 0;
     for (registry) |command| width = @max(width, command.name.len);
@@ -334,6 +332,7 @@ pub fn validate(
     command: Command,
     args: []const []const u8,
 ) Allocator.Error!?[]const u8 {
+    _ = io;
     var rest = args;
     var spec = specOf(command, null);
 
@@ -398,18 +397,7 @@ pub fn validate(
                 const detail = try arena.print("no such command '{s}'", .{value});
                 return try problem(arena, command, spec, detail);
             },
-            .terminals => if (!kitty.configured(io, value)) {
-                const names = kitty.names(io, arena);
-                const detail = if (names.len == 0)
-                    try arena.print("no quick access terminal named '{s}'", .{value})
-                else
-                    try arena.print(
-                        "no quick access terminal named '{s}'; configured: {s}",
-                        .{ value, try std.mem.join(arena, ", ", names) },
-                    );
-                return try problem(arena, command, spec, detail);
-            },
-            .free, .state_keys, .space_labels => {},
+            .free => {},
         }
     }
     return null;
@@ -548,47 +536,14 @@ fn offerValues(
     partial: []const u8,
     argument: commands.Arg,
 ) Allocator.Error!void {
+    _ = io;
     switch (argument.source) {
         .free => {},
         .fixed => for (argument.values) |value| try offer(out, arena, partial, value, ""),
         .commands => for (registry) |command| {
             try offer(out, arena, partial, command.name, command.summary);
         },
-        .terminals => for (kitty.names(io, arena)) |name| {
-            try offer(out, arena, partial, name, "");
-        },
-        .state_keys => {
-            const keys = askDaemon(arena, "state", &.{"list"}) orelse return;
-            var lines = std.mem.splitScalar(u8, keys, '\n');
-            while (lines.next()) |key| try offer(out, arena, partial, key, "");
-        },
-        .space_labels => {
-            // The argument is a comma-separated list, so only the field the cursor
-            // is in is completed, and a candidate keeps the fields before it.
-            const field_start = if (std.mem.lastIndexOfScalar(u8, partial, ',')) |comma| comma + 1 else 0;
-            const already_typed = partial[0..field_start];
-
-            const labels = askDaemon(arena, "wm", &.{"space-labels"}) orelse return;
-            var lines = std.mem.splitScalar(u8, labels, '\n');
-            while (lines.next()) |label| {
-                if (label.len == 0) continue;
-                const candidate = try arena.print("{s}{s}", .{ already_typed, label });
-                try offer(out, arena, partial, candidate, "");
-            }
-        },
     }
-}
-
-/// Ask a running daemon for the value of one command, for the values only it can
-/// enumerate. Null when no daemon is listening, or when it refused - a completion
-/// offers what it can and never fails a TAB over it.
-fn askDaemon(arena: Allocator, command: []const u8, args: []const []const u8) ?[]const u8 {
-    var response: [8 * 1024]u8 = undefined;
-    const reply = control.query(arena, command, args, &response) orelse return null;
-    return switch (control.decode(reply) orelse return null) {
-        .ok => |payload| if (payload.len > 0) arena.dupe(u8, payload) catch null else null,
-        .err => null,
-    };
 }
 
 fn offerFlags(
