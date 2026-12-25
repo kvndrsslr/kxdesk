@@ -5,6 +5,8 @@
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
+#include <limits.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
 #include <stdbool.h>
@@ -14,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -201,4 +205,107 @@ int64_t kx_socket_message(const char* path, const void* request, size_t request_
 
   out[(size_t)total < cap ? (size_t)total : cap - 1] = '\0';
   return total;
+}
+
+
+int32_t kx_lstat(const char* path, uint32_t* mode, uint32_t* uid, uint32_t* gid) {
+  if (!path || !mode || !uid || !gid) return -1;
+  struct stat st;
+  if (lstat(path, &st) != 0) {
+    if (errno == ENOENT || errno == ENOTDIR) return 0;
+    return -1;
+  }
+  *mode = (uint32_t)st.st_mode;
+  *uid = (uint32_t)st.st_uid;
+  *gid = (uint32_t)st.st_gid;
+  return 1;
+}
+
+bool kx_chmod_nofollow(const char* path, uint32_t mode) {
+  if (!path) return false;
+  return lchmod(path, (mode_t)mode) == 0;
+}
+
+bool kx_fsync_dir(const char* path) {
+  if (!path) return false;
+  int fd = open(path, O_RDONLY | O_DIRECTORY);
+  if (fd < 0) return false;
+  int rc = fsync(fd);
+  close(fd);
+  return rc == 0;
+}
+
+bool kx_boot_id(char* out, size_t cap) {
+  if (!out || cap < 2) return false;
+  size_t size = cap;
+  if (sysctlbyname("kern.bootsessionuuid", out, &size, NULL, 0) != 0) return false;
+  if (size > 0 && out[size - 1] == '\0') size--;
+  if (size >= cap) size = cap - 1;
+  out[size] = '\0';
+  return size > 0;
+}
+
+bool kx_real_path(const char* path, char* out, size_t cap) {
+  if (!path || !out || cap == 0) return false;
+  char resolved[PATH_MAX];
+  if (realpath(path, resolved) == NULL) return false;
+  if (strlen(resolved) >= cap) return false;
+  strcpy(out, resolved);
+  return true;
+}
+
+static bool kx_proc_path(int32_t pid, char* out, size_t cap) {
+  if (!out || cap == 0) return false;
+  int n = proc_pidpath(pid, out, (uint32_t)cap);
+  if (n <= 0) return false;
+  out[n < (int)cap ? n : (int)cap - 1] = '\0';
+  return true;
+}
+
+bool kx_process_info(int32_t pid, int64_t* start_usec, uint32_t* uid, char* path, size_t cap) {
+  if (pid <= 0 || !start_usec || !uid) return false;
+  struct proc_bsdinfo info;
+  if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info)) != (int)sizeof(info)) return false;
+  *start_usec = (int64_t)info.pbi_start_tvsec * 1000000LL + (int64_t)info.pbi_start_tvusec;
+  *uid = (uint32_t)info.pbi_uid;
+  if (path && cap > 0) {
+    if (!kx_proc_path(pid, path, cap)) path[0] = '\0';
+  }
+  return true;
+}
+
+bool kx_process_matches(int32_t pid, int64_t start_usec, const char* expected_path) {
+  if (!expected_path) return false;
+  int64_t start = 0;
+  uint32_t uid = 0;
+  char actual[PATH_MAX];
+  if (!kx_process_info(pid, &start, &uid, actual, sizeof(actual))) return false;
+  if (start != start_usec) return false;
+  if (uid != (uint32_t)geteuid()) return false;
+  if (actual[0] == '\0') return false;
+
+  char resolved[PATH_MAX];
+  const char* expected = expected_path;
+  if (realpath(expected_path, resolved) != NULL) expected = resolved;
+  if (strcmp(actual, expected) == 0) return true;
+  if (strcmp(actual, expected_path) == 0) return true;
+
+  char actual_resolved[PATH_MAX];
+  if (realpath(actual, actual_resolved) != NULL && strcmp(actual_resolved, expected) == 0) return true;
+  return false;
+}
+
+bool kx_socket_is_live(const char* path) {
+  if (!path) return false;
+  struct sockaddr_un address;
+  memset(&address, 0, sizeof(address));
+  address.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof(address.sun_path)) return false;
+  strcpy(address.sun_path, path);
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return false;
+  int rc = connect(fd, (const struct sockaddr*)&address, sizeof(address));
+  int err = errno;
+  close(fd);
+  return rc == 0 || (rc < 0 && err == EINPROGRESS);
 }

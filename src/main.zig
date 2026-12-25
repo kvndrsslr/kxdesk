@@ -158,8 +158,17 @@ fn emit(io: std.Io, stream: Stream, text: []const u8) void {
 
 fn fail(io: std.Io, err: anyerror) noreturn {
     emit(io, .stderr, switch (err) {
-        error.ServerModeDisabled => "kxdesk: server mode is disabled on this machine (state: server-mode.disabled)",
+        error.ServerModeDisabled => "kxdesk: server mode is disabled on this machine (state: server-mode.disabled or root kill switch)",
         error.ServerModeNeedsUser => "kxdesk: server mode runs as you - run it without sudo",
+        error.HomeUnset => "kxdesk: HOME is not set; server mode will not fall back to /tmp",
+        error.NoSshKeys => "kxdesk: no 1Password SSH Key items tagged server-mode were found",
+        error.OnePasswordUnavailable => "kxdesk: 1Password could not hand over the selected keys",
+        error.InvalidOnePasswordResponse => "kxdesk: 1Password returned an unexpected item listing",
+        error.AgentSocketOccupied => "kxdesk: an unknown live process occupies the server-mode agent socket; refusing to kill it",
+        error.ServerModeUnsafePath => "kxdesk: server mode refused an unsafe path (symlink, wrong owner or wrong file type)",
+        error.SshWiringUnverified => "kxdesk: ssh does not see the server-mode agent; configuration was rolled back",
+        error.GitConfigFailed => "kxdesk: git configuration could not be updated or restored",
+        error.ServerModeRecoveryIncomplete => "kxdesk: server mode cleanup incomplete; backups and error state kept - run `kxdesk server-mode status` and retry `kxdesk server-mode recover`",
         error.ShadowHelperMissing => "kxdesk: kxdesk-shadow-helper is not installed beside this binary (run `zig build` or reinstall kxdesk)",
         error.ShadowUnavailable => "kxdesk: shadow helper did not answer - see " ++ shadow.log_path,
         else => @errorName(err),

@@ -62,6 +62,37 @@ test "server mode is off when the store says so, and only an explicit false says
     try std.testing.expect(!server_mode.disabled(io, &db));
 }
 
+test "disabled fails closed when the state database exists but is unreadable" {
+    const io = std.testing.io;
+    const path = "/tmp/kxdesk-tests-corrupt.db";
+    const bytes = "this is not a sqlite database\n";
+    {
+        var file = try std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+    }
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    var corrupt = store.Store.openForReading(path);
+    defer corrupt.close();
+    try std.testing.expect(server_mode.disabled(io, &corrupt));
+
+    // Absent database is the ordinary not-configured state.
+    const absent_path = "/tmp/kxdesk-tests-absent-server-mode.db";
+    std.Io.Dir.deleteFileAbsolute(io, absent_path) catch {};
+    var absent = store.Store.openForReading(absent_path);
+    defer absent.close();
+    try std.testing.expect(!server_mode.disabled(io, &absent));
+
+    // The root kill switch only disables when root-owned, regular and not
+    // group/world writable.
+    try std.testing.expect(server_mode.killSwitchDisables(0o100644, 0));
+    try std.testing.expect(!server_mode.killSwitchDisables(0o100644, 501));
+    try std.testing.expect(!server_mode.killSwitchDisables(0o100664, 0));
+    try std.testing.expect(!server_mode.killSwitchDisables(0o100666, 0));
+    try std.testing.expect(!server_mode.killSwitchDisables(0o040755, 0));
+}
+
 test "KXDESK_STATE seam" {
     const seam = "/tmp/kxdesk-tests-seam.db";
     try std.testing.expectEqual(@as(c_int, 0), setenv("KXDESK_STATE", seam, 1));
@@ -81,6 +112,22 @@ test "cli.validate rejects malformed" {
 
     const missing = try cli.validate(arena.allocator(), std.testing.io, command, &.{"get"});
     try std.testing.expect(missing != null);
+}
+
+test "cli.validate server-mode accepts recover and status --json, rejects malformed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const command = cli.find("server-mode") orelse return error.TestUnexpectedResult;
+
+    try std.testing.expect((try cli.validate(a, std.testing.io, command, &.{"recover"})) == null);
+    try std.testing.expect((try cli.validate(a, std.testing.io, command, &.{ "status", "--json" })) == null);
+    try std.testing.expect((try cli.validate(a, std.testing.io, command, &.{"status"})) == null);
+
+    try std.testing.expect((try cli.validate(a, std.testing.io, command, &.{"bogus"})) != null);
+    try std.testing.expect((try cli.validate(a, std.testing.io, command, &.{ "status", "--bogus" })) != null);
+    try std.testing.expect((try cli.validate(a, std.testing.io, command, &.{ "recover", "extra" })) != null);
+    try std.testing.expect((try cli.validate(a, std.testing.io, command, &.{ "enter", "extra" })) != null);
 }
 
 test "shadow status parses the stub's mode and counts" {

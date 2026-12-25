@@ -34,17 +34,30 @@ kxdesk state list [prefix]
 
 Stored at `~/Library/Application Support/kxdesk/state.db`; `KXDESK_STATE`
 overrides the path for tests. One key takes server mode off a machine
-wholesale: `server-mode.disabled`.
+wholesale: `server-mode.disabled` (explicit false values leave it available;
+an unreadable existing database is treated as disabled). A root-owned,
+non-group/world-writable file at
+`/Library/Application Support/kxdesk/server-mode.disabled` also disables the
+mode. `server-mode.ttl-seconds` optionally limits how long added keys live.
 
 ### `server-mode`
 
 ```sh
-kxdesk server-mode enter|exit|toggle|status|refresh
+kxdesk server-mode enter|exit|toggle|status|refresh|recover
+kxdesk server-mode status --json
 ```
 
 Runs as the logged-in user, because `op`'s unlock belongs to the desktop
-session. State lives in `~/Library/Application Support/kxdesk/server-mode`;
-`exit` restores ssh and git configuration and wipes the materialized keys.
+session. Only SSH Key items tagged `server-mode` in `my.1password.com` are
+materialized. Private key files are deleted as soon as `ssh-add` has loaded
+them; git signing goes through a small wrapper that talks to the dedicated
+agent. State lives in `~/Library/Application Support/kxdesk/server-mode` as
+transactional JSON (`state.json`); `exit` restores ssh and git configuration
+atomically and wipes key, public-key and wrapper files. `recover` restores a
+stale, expired or interrupted session (also run at login by the cleanup
+LaunchAgent). SSH wiring uses a managed `Include` fragment and is verified
+with `ssh -G` before the mode reports active. The plain `status` output keeps
+`server mode: active` / `server mode: inactive` for the OmniWM widget.
 
 ### `shadow`
 
@@ -69,8 +82,11 @@ git diff --check
 ./zig-out/bin/kxdesk --help
 ./zig-out/bin/kxdesk shadow status
 ./zig-out/bin/kxdesk server-mode status
+./zig-out/bin/kxdesk server-mode status --json
 ```
 
-`KXDESK_STATE=/tmp/probe.db` is the sandbox seam for state/server-mode probes.
+`KXDESK_STATE=/tmp/probe.db` and
+`KXDESK_SERVER_MODE_STATE=/tmp/probe-state` are the sandbox seams for
+state/server-mode probes.
 `sign.sh` signs the bundle with the local stable identity so shadow-helper and
 other TCC grants survive rebuilds.

@@ -102,8 +102,16 @@ pub const all = [_]Command{
             .{ .name = "enter", .summary = "materialize the keys, start the agent, and rewire ssh and git" },
             .{ .name = "exit", .summary = "put all of that back and wipe the keys" },
             .{ .name = "toggle", .summary = "enter if the mode is off, exit if it is on" },
-            .{ .name = "status", .summary = "say whether the mode is on, and what it serves", .default = true },
+            .{
+                .name = "status",
+                .summary = "say whether the mode is on, and what it serves",
+                .default = true,
+                .flags = &.{
+                    .{ .name = "--json", .summary = "print the status as JSON" },
+                },
+            },
             .{ .name = "refresh", .summary = "exit, then enter: for a key or remote added since" },
+            .{ .name = "recover", .summary = "restore and clean up a stale, expired or interrupted session" },
         },
     },
 };

@@ -59,7 +59,7 @@ pub const Store = struct {
         const home = if (platform.kx_env("HOME", &environment, environment.len))
             std.mem.sliceTo(&environment, 0)
         else
-            "/tmp";
+            return buffer[0..0];
 
         return std.fmt.bufPrint(buffer, "{s}/Library/Application Support/kxdesk/state.db", .{home}) catch
             buffer[0..0];
